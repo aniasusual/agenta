@@ -1,3 +1,5 @@
+from oss.src.core.blackboard.interface import BlackboardDAOInterface
+from oss.src.core.blackboard.service import BlackboardService
 from oss.src.core.blackboard.types import (
     ActionApproval,
     ActionApprovalCreate,
@@ -12,7 +14,6 @@ from oss.src.core.blackboard.types import (
     TaskPriority,
     TaskStatus,
 )
-from oss.src.core.blackboard.interface import BlackboardDAOInterface
 
 __all__ = [
     "TaskStatus",
@@ -28,4 +29,5 @@ __all__ = [
     "ActionApprovalCreate",
     "ActionApprovalResolve",
     "BlackboardDAOInterface",
+    "BlackboardService",
 ]

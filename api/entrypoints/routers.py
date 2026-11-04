@@ -141,6 +141,10 @@ from oss.src.apis.fastapi.queries.router import SimpleQueriesRouter
 from oss.src.apis.fastapi.applications.router import ApplicationsRouter
 from oss.src.apis.fastapi.applications.router import SimpleApplicationsRouter
 from oss.src.apis.fastapi.folders.router import FoldersRouter
+from oss.src.apis.fastapi.blackboard.router import BlackboardRouter
+from oss.src.core.blackboard.service import BlackboardService
+from oss.src.dbs.postgres.blackboard.dao import BlackboardDAO
+from oss.src.dbs.redis.blackboard.watch import BlackboardWatchPublisher
 from oss.src.apis.fastapi.workflows.router import WorkflowsRouter
 from oss.src.apis.fastapi.agent_templates.router import AgentTemplatesRouter
 from oss.src.apis.fastapi.skills.router import SkillsRouter
@@ -785,6 +789,7 @@ session_inputs_dao = SessionInputsDAO(engine=_transactions_engine)
 connections_dao = ConnectionsDAO(engine=_transactions_engine)
 mounts_dao = MountsDAO(engine=_transactions_engine)
 session_attachments_dao = SessionAttachmentsDAO(engine=_transactions_engine)
+blackboard_dao = BlackboardDAO(engine=_transactions_engine)
 
 # Built here rather than beside the other gateway wiring below: the vault holds the
 # endpoint registrar, and the gateway service holds a resolver built over the vault, so the
@@ -1241,6 +1246,14 @@ simple_applications = SimpleApplicationsRouter(
 
 folders = FoldersRouter(
     folders_service=folders_service,
+)
+blackboard_watch = BlackboardWatchPublisher(redis_client=_streams_engine.get_redis())
+blackboard_service = BlackboardService(
+    blackboard_dao=blackboard_dao,
+    watch_publisher=blackboard_watch,
+)
+blackboard = BlackboardRouter(
+    blackboard_service=blackboard_service,
 )
 
 workflows = WorkflowsRouter(
@@ -1972,6 +1985,11 @@ app.include_router(
     router=folders.router,
     prefix="/folders",
     tags=["Folders"],
+)
+app.include_router(
+    router=blackboard.router,
+    prefix="/blackboard",
+    tags=["Blackboard"],
 )
 
 app.include_router(
