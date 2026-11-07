@@ -188,7 +188,7 @@ const Auth = () => {
                             ? "/assets/logos/Agenta-logo-full-dark.svg"
                             : "/assets/logos/Agenta-logo-full-light.svg"
                     }
-                    alt="Agenta"
+                    alt="80degrees"
                     className="h-[23px] w-auto"
                 />
             }
@@ -438,7 +438,7 @@ const Auth = () => {
 
             {isDemo() && !isLoginCodeVisible && shouldShowNormalAuthFlow && (
                 <p className="auth-terms">
-                    By continuing, you agree to Agenta's{" "}
+                    By continuing, you agree to 80degrees'{" "}
                     <a
                         target="_blank"
                         rel="noopener noreferrer"

@@ -41,7 +41,7 @@ export function deriveEntry(config: AuthConfig, lastMethod: string | null): Entr
         showEmailEntry,
         // Absence of a remembered method is a first visit.
         isReturning: Boolean(lastMethod),
-        heading: lastMethod ? "Welcome back" : "Welcome to Agenta",
+        heading: lastMethod ? "Welcome back" : "Welcome to 80degrees",
     }
 }
 
