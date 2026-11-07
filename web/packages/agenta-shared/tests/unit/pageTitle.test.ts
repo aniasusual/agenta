@@ -19,8 +19,8 @@ describe("formatPageTitle", () => {
         )
     })
 
-    it("uses Agenta when the context is missing", () => {
-        expect(formatPageTitle("Settings")).toBe("Settings | Agenta")
+    it("uses 80degrees when the context is missing", () => {
+        expect(formatPageTitle("Settings")).toBe("Settings | 80degrees")
     })
 })
 

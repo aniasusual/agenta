@@ -42,7 +42,7 @@ const sidebarCollapsedStorage = {
 
 export const sidebarCollapsedAtom = atomWithStorage<boolean>(
     SIDEBAR_COLLAPSED_STORAGE_KEY,
-    false,
+    true,
     sidebarCollapsedStorage,
 )
 const jsonNumberStorage = createJSONStorage<number>(() => localStorage)
@@ -74,7 +74,7 @@ export const sidebarPopupGroupsAtomFamily = atomFamily((_scopeId: string) => ato
  * (the mobile drawer passes an expanded flag that is never the desktop rail's), so only the shell
  * knows which state a given scope is in.
  */
-export const sidebarCollapsedScopeAtomFamily = atomFamily((_scopeId: string) => atom(false))
+export const sidebarCollapsedScopeAtomFamily = atomFamily((_scopeId: string) => atom(true))
 
 /**
  * The `defaultOpen` keys the shell is currently displaying as expanded, published per scope.

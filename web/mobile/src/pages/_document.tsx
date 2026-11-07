@@ -22,8 +22,8 @@ export default function Document() {
                 <link rel="apple-touch-icon" href="/m/assets/agenta-symbol.svg" />
                 {/* The website's card: og:image must be absolute, and this app's host is only known at runtime. */}
                 <meta property="og:type" content="website" />
-                <meta property="og:site_name" content="Agenta" />
-                <meta property="og:title" content="Agenta" />
+                <meta property="og:site_name" content="80degrees" />
+                <meta property="og:title" content="80degrees" />
                 <meta
                     property="og:description"
                     content="The open-source, no-code agent workspace."

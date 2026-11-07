@@ -93,7 +93,7 @@ export const ONBOARDING_QUESTIONS = [
     },
     {
         id: "source",
-        title: "How did you hear about Agenta?",
+        title: "How did you hear about 80degrees?",
         subtitle: "Pick the one that fits best.",
         dot: "How you found us",
         enabled: true,

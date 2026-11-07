@@ -128,7 +128,7 @@ export const SignInScreen = () => {
         chip = <EmailChip email={flow.email} onChange={() => void changeEmail()} />
         if (methods.password) {
             heading = "Enter your password"
-            subheading = "New to Agenta? The password you choose here creates your account."
+            subheading = "New to 80degrees? The password you choose here creates your account."
         } else if (methods.otp) {
             heading = "Get a sign-in code"
             subheading = "We will email a one-time code to this address."
@@ -216,7 +216,7 @@ export const SignInScreen = () => {
                     />
                 ) : null}
                 <p className="m-0 text-xs leading-[18px] text-muted-foreground [&_a]:text-muted-foreground [&_a]:no-underline [&_a:hover]:text-foreground [&_a:hover]:underline">
-                    By continuing, you agree to Agenta&apos;s{" "}
+                    By continuing, you agree to 80degrees&apos;s{" "}
                     <a href={TERMS_URL} target="_blank" rel="noopener noreferrer">
                         Terms of Service
                     </a>{" "}

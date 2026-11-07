@@ -69,7 +69,7 @@ export const FEATURE_GUIDES: Record<FeatureGuideKey, FeatureGuide> = {
     skills: {
         title: "Skills",
         headline: "Teach your agents how your team works",
-        body: "Define your agent with AGENTS.md, skills, and MCP servers. You can bring skills and MCP servers from the agent ecosystem into Agenta.",
+        body: "Define your agent with AGENTS.md, skills, and MCP servers. You can bring skills and MCP servers from the agent ecosystem into 80degrees.",
         docsUrl: "https://agenta.ai/docs/concepts/skills",
         icons: {main: GraduationCap, left: NotePencil, right: TerminalWindow},
         templateKeys: [],

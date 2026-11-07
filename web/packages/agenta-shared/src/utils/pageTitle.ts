@@ -1,4 +1,4 @@
-export const DEFAULT_PAGE_TITLE = "Agenta"
+export const DEFAULT_PAGE_TITLE = "80degrees"
 export const SESSION_TITLE_MAX_LENGTH = 60
 
 export const normalizeTitlePart = (value?: string | null): string =>
