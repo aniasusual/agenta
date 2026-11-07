@@ -152,6 +152,14 @@ class BlackboardRouter:
             operation_id="watch_blackboard_events",
             status_code=status.HTTP_200_OK,
         )
+        # Chief of Staff Situational Briefing
+        self.router.add_api_route(
+            "/briefing",
+            self.get_briefing,
+            methods=["GET"],
+            operation_id="get_chief_of_staff_briefing",
+            status_code=status.HTTP_200_OK,
+        )
 
     # --- TASKS ENDPOINTS --------------------------------------------------- #
 
@@ -388,3 +396,15 @@ class BlackboardRouter:
                 "X-Accel-Buffering": "no",
             },
         )
+    # --- BRIEFING ENDPOINT ------------------------------------------------- #
+
+    async def get_briefing(
+        self,
+        *,
+        request: Request,
+        project_id: Optional[UUID] = Query(None),
+    ) -> dict:
+        resolved_project_id = _resolve_project_id(request, project_id)
+        from oss.src.core.blackboard.chief_of_staff import ChiefOfStaffEngine
+        engine = ChiefOfStaffEngine(blackboard_service=self.service)
+        return await engine.generate_briefing(project_id=resolved_project_id)
