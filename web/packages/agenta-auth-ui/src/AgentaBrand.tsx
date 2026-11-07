@@ -8,7 +8,7 @@ export interface AgentaMarkProps extends ImgHTMLAttributes<HTMLImageElement> {
 
 export const AgentaMark = ({className, markClassName: _unused, ...props}: AgentaMarkProps) => (
     <img
-        src="/m/assets/logo-white1.png"
+        src="/assets/logo-white1.png"
         alt="80degrees"
         className={clsx("size-7 shrink-0 object-contain", className)}
         {...props}
@@ -28,13 +28,13 @@ export const AgentaWordmark = ({
     height: _h,
     ...props
 }: AgentaWordmarkProps) => (
-    <div className={clsx("inline-flex items-center gap-2.5", className)} {...props}>
+    <div className={clsx("inline-flex items-center gap-1.5", className)} {...props}>
         <img
-            src="/m/assets/logo-white1.png"
+            src="/assets/logo-white1.png"
             alt="80degrees"
-            className="h-6 w-6 shrink-0 object-contain"
+            className="size-4 shrink-0 object-contain"
         />
-        <span className="text-[15px] font-semibold tracking-tight text-foreground select-none">
+        <span className="text-[13.5px] font-semibold tracking-tight text-foreground select-none">
             80degrees
         </span>
     </div>

@@ -181,16 +181,16 @@ const Auth = () => {
         <AuthShell
             displayFontUrl={displayFontUrl}
             header={
-                /* eslint-disable-next-line @next/next/no-img-element -- local SVG logo, no optimization needed */
-                <img
-                    src={
-                        isDark
-                            ? "/assets/logos/Agenta-logo-full-dark.svg"
-                            : "/assets/logos/Agenta-logo-full-light.svg"
-                    }
-                    alt="80degrees"
-                    className="h-[23px] w-auto"
-                />
+                <div className="flex items-center gap-1.5">
+                    <img
+                        src="/assets/logo-white1.png"
+                        alt="80degrees"
+                        className="h-[20px] w-[20px] object-contain shrink-0"
+                    />
+                    <span className="text-[15px] font-semibold tracking-tight text-foreground select-none">
+                        80degrees
+                    </span>
+                </div>
             }
             overlay={
                 message.type && message.type !== "error" ? (
