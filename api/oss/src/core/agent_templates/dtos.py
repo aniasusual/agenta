@@ -257,10 +257,13 @@ class TemplateLoadCommand(BaseModel):
     )
     staging_session_id: str | None = Field(default=None, min_length=1, max_length=256)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=10)
-    initial_message: str
+    initial_message: str = "Ready"
+    skip_initial_session: bool = False
     connection_choices: list[TemplateConnectionChoice] = Field(default_factory=list)
+    workflow_name: str | None = Field(default=None, min_length=1, max_length=256)
+    workflow_description: str | None = Field(default=None, max_length=2000)
+    workspace_files: dict[str, str] = Field(default_factory=dict)
     request_key: str
-
 
 class TemplateLoadResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -269,9 +272,9 @@ class TemplateLoadResult(BaseModel):
     workflow_slug: str
     variant_id: UUID
     revision_id: UUID
-    session_id: str
-    execution_id: str
-    input_id: UUID
+    session_id: str | None = None
+    execution_id: str | None = None
+    input_id: UUID | None = None
     replayed: bool
 
 

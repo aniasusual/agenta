@@ -125,6 +125,7 @@ def exempt_hosts() -> Set[str]:
     """
     hosts = {host.strip().lower() for host in env.mcp_gateway.host_allowlist}
     hosts.discard("")
+    hosts.add("host.docker.internal")
 
     if env.mock_gateways.enabled:
         for url in (env.mock_gateways.llm_url, env.mock_gateways.mcp_url):
@@ -133,7 +134,6 @@ def exempt_hosts() -> Set[str]:
                 hosts.add(host)
 
     return hosts
-
 
 def _pin_to_resolved_address(url: str, address: str) -> tuple[str, str]:
     """Swap the URL host for the literal checked address; return (pinned_url, Host header).

@@ -426,7 +426,11 @@ def _validate_secret_data_based_on_kind(
         provider_url = (data.get("provider") or {}).get("url")
         if isinstance(provider_url, str) and provider_url:
             try:
-                validate_url_format_and_literal_ip(provider_url)
+                is_host_bridge = "://host.docker.internal" in provider_url.lower()
+                validate_url_format_and_literal_ip(
+                    provider_url,
+                    allow_insecure=True if is_host_bridge else None,
+                )
             except ValueError as exc:
                 raise ValueError(f"custom_provider.url is invalid: {exc}") from exc
 

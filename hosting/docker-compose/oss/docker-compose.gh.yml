@@ -62,9 +62,9 @@ services:
 
     api:
         # === IMAGE ================================================ #
-        # build:
-        #     context: ../../..
-        #     dockerfile: api/oss/docker/Dockerfile.gh
+        build:
+            context: ../../..
+            dockerfile: api/oss/docker/Dockerfile.gh
         image: ghcr.io/agenta-ai/${AGENTA_API_IMAGE_NAME:-agenta-api}:${AGENTA_API_IMAGE_TAG:-latest}
         # === EXECUTION ============================================ #
         # A worker recycled at --max-requests finishes its open requests (an LLM gateway
@@ -139,9 +139,9 @@ services:
 
     worker-streams:
         # === IMAGE ================================================ #
-        # build:
-        #     context: ../../..
-        #     dockerfile: api/oss/docker/Dockerfile.gh
+        build:
+            context: ../../..
+            dockerfile: api/oss/docker/Dockerfile.gh
         image: ghcr.io/agenta-ai/${AGENTA_API_IMAGE_NAME:-agenta-api}:${AGENTA_API_IMAGE_TAG:-latest}
         # === EXECUTION ============================================ #
         command:
@@ -184,9 +184,9 @@ services:
 
     worker-queues:
         # === IMAGE ================================================ #
-        # build:
-        #     context: ../../..
-        #     dockerfile: api/oss/docker/Dockerfile.gh
+        build:
+            context: ../../..
+            dockerfile: api/oss/docker/Dockerfile.gh
         image: ghcr.io/agenta-ai/${AGENTA_API_IMAGE_NAME:-agenta-api}:${AGENTA_API_IMAGE_TAG:-latest}
         # === EXECUTION ============================================ #
         command:
@@ -229,9 +229,9 @@ services:
 
     cron:
         # === IMAGE ================================================ #
-        # build:
-        #     context: ../../..
-        #     dockerfile: api/oss/docker/Dockerfile.gh
+        build:
+            context: ../../..
+            dockerfile: api/oss/docker/Dockerfile.gh
         image: ghcr.io/agenta-ai/${AGENTA_API_IMAGE_NAME:-agenta-api}:${AGENTA_API_IMAGE_TAG:-latest}
         # === EXECUTION ============================================ #
         init: true
@@ -256,9 +256,9 @@ services:
 
     alembic:
         # === IMAGE ================================================ #
-        # build:
-        #     context: ../../..
-        #     dockerfile: api/oss/docker/Dockerfile.gh
+        build:
+            context: ../../..
+            dockerfile: api/oss/docker/Dockerfile.gh
         image: ghcr.io/agenta-ai/${AGENTA_API_IMAGE_NAME:-agenta-api}:${AGENTA_API_IMAGE_TAG:-latest}
         # === EXECUTION ============================================ #
         command: sh -c "python -m oss.databases.postgres.migrations.runner"

@@ -102,6 +102,8 @@ class TemplateCompiler:
         bindings: TemplateBindingPlan,
         installed_skills: list[InstalledSkillRef],
         first_message: str,
+        workflow_name: str | None = None,
+        workflow_description: str | None = None,
     ) -> CompiledTemplate:
         revision = base_revision.model_copy(deep=True)
         parameters = revision.parameters
@@ -119,7 +121,23 @@ class TemplateCompiler:
         if not isinstance(instructions, dict):
             instructions = {}
         instructions = copy.deepcopy(instructions)
-        instructions["agents_md"] = package.agent.instructions
+        caller_agents_md = (
+            instructions.get("agents_md", "").strip()
+            if isinstance(instructions.get("agents_md"), str)
+            else ""
+        )
+        package_agents_md = (package.agent.instructions or "").strip()
+        if (
+            "<!-- 80DEGREES_COMPANY_CONTEXT_START -->" in caller_agents_md
+            and caller_agents_md != package_agents_md
+        ):
+            instructions["agents_md"] = (
+                f"{caller_agents_md}\n\n---\n\n{package_agents_md}"
+                if package_agents_md and package_agents_md not in caller_agents_md
+                else caller_agents_md
+            )
+        else:
+            instructions["agents_md"] = package.agent.instructions
         agent["instructions"] = instructions
         descriptions = {skill.name: skill.description for skill in package.skills}
         agent["skills"] = _append_unique(
@@ -151,8 +169,10 @@ class TemplateCompiler:
 
         parameters["agent"] = agent
         return CompiledTemplate(
-            workflow_name=package.agent.name,
-            workflow_description=package.agent.description,
+            workflow_name=(workflow_name or "").strip() or package.agent.name,
+            workflow_description=(
+                (workflow_description or "").strip() or package.agent.description
+            ),
             revision_data=revision,
             workspace=package.workspace.model_copy(deep=True),
             first_message=first_message,

@@ -65,14 +65,16 @@ class TemplateLoadRequest(_StrictRequestModel):
     )
     staging_session_id: str | None = Field(default=None, min_length=1, max_length=256)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=10)
-    initial_message: str = Field(min_length=1, max_length=20_000)
+    initial_message: str = Field(default="", max_length=20_000)
+    skip_initial_session: bool = False
     connection_choices: list[TemplateConnectionChoiceRequest] = Field(
         default_factory=list,
         max_length=64,
     )
-    # Requested visibility of the new agent (see `WorkflowCreate.visibility`).
+    workflow_name: str | None = Field(default=None, min_length=1, max_length=256)
+    workflow_description: str | None = Field(default=None, max_length=2000)
+    workspace_files: dict[str, str] = Field(default_factory=dict)
     visibility: Visibility | None = None
-
     @model_validator(mode="before")
     @classmethod
     def reject_server_owned_fields(cls, value: Any) -> Any:
@@ -86,14 +88,17 @@ class TemplateLoadRequest(_StrictRequestModel):
                     raise ValueError("'_ag' is server-owned and cannot be supplied.")
         return value
 
-    @field_validator("initial_message")
-    @classmethod
-    def normalize_initial_message(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("initial_message must not be blank")
-        return value
-
+    @model_validator(mode="after")
+    def normalize_initial_message(self) -> "TemplateLoadRequest":
+        cleaned = (self.initial_message or "").strip()
+        if not cleaned:
+            if self.skip_initial_session:
+                self.initial_message = "Ready"
+            else:
+                raise ValueError("initial_message must not be blank")
+        else:
+            self.initial_message = cleaned
+        return self
     def to_domain(self, *, request_key: str) -> TemplateLoadCommand:
         return TemplateLoadCommand.model_validate(
             {

@@ -89,6 +89,7 @@ _KNOWN_EVENTS = {
     WATCH_EVENT_INTERACTION,
     "session-changed",
     "workflow-changed",
+    "blackboard_event",
 }
 # Each project event family also needs its view permission in the project route's conjunction.
 

@@ -183,3 +183,29 @@ def test_compiler_rejects_invalid_native_agent_configuration():
         )
 
     assert error.value.code == "native_agent_invalid"
+
+
+def test_compiler_merges_company_context_into_v1_instructions():
+    base = _base_revision()
+    company_context = (
+        "<!-- 80DEGREES_COMPANY_CONTEXT_START -->\n"
+        "# Chief of Staff for Acme\n"
+        "<!-- 80DEGREES_COMPANY_CONTEXT_END -->"
+    )
+    base.parameters["agent"]["instructions"]["agents_md"] = company_context
+
+    compiled = TemplateCompiler().compile(
+        package=_package(),
+        base_revision=base,
+        bindings=TemplateBindingPlan(),
+        installed_skills=[],
+        first_message="Configure the agent.",
+        workflow_name="Chief of Staff",
+        workflow_description="Executive coordinator.",
+    )
+
+    agents_md = compiled.revision_data.parameters["agent"]["instructions"]["agents_md"]
+    assert company_context in agents_md
+    assert _package().agent.instructions in agents_md
+    assert compiled.workflow_name == "Chief of Staff"
+    assert compiled.workflow_description == "Executive coordinator."

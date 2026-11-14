@@ -24,7 +24,7 @@ from oss.src.core.agent_templates.exceptions import (
 )
 from oss.src.core.agent_templates.interfaces import TemplateSourceResolver
 from oss.src.core.agent_templates.message import compose_first_message
-from oss.src.core.agent_templates.models import PreparedTemplateLoad
+from oss.src.core.agent_templates.models import ParsedWorkspaceFile, PreparedTemplateLoad
 from oss.src.core.agent_templates.parser import TemplatePackageParser
 from oss.src.core.agent_templates.provenance import (
     read_create_request,
@@ -216,6 +216,21 @@ class AgentTemplateLoader:
             request_key=request_key,
             request_fingerprint=request_fingerprint,
         )
+        if command.skip_initial_session:
+            if not all(
+                (workflow.id, workflow.slug, workflow.variant_id, workflow.revision_id)
+            ):
+                raise TemplateWorkflowCreationFailed()
+            return TemplateLoadResult(
+                workflow_id=workflow.id,
+                workflow_slug=workflow.slug,
+                variant_id=workflow.variant_id,
+                revision_id=workflow.revision_id,
+                session_id=None,
+                execution_id=None,
+                input_id=None,
+                replayed=True,
+            )
         start = await self._session_starts_service.fetch_started(
             project_id=project_id,
             request_key=self._start_key(
@@ -352,7 +367,22 @@ class AgentTemplateLoader:
             bindings=bindings,
             installed_skills=planned_skills,
             first_message=first_message,
+            workflow_name=command.workflow_name,
+            workflow_description=command.workflow_description,
         )
+        if command.workspace_files:
+            by_path = {item.path: item for item in compiled.workspace.files}
+            dir_set = {d.strip("/") for d in compiled.workspace.directories}
+            for rel_path, content_str in command.workspace_files.items():
+                norm_path = rel_path.strip("/")
+                if not norm_path or norm_path in dir_set:
+                    continue
+                by_path[norm_path] = ParsedWorkspaceFile(
+                    source=norm_path,
+                    path=norm_path,
+                    content=content_str.encode("utf-8"),
+                )
+            compiled.workspace.files = list(by_path.values())
         origin_meta = template_origin_meta(resolved)
         expected_origin = origin_meta["_ag"]["template_origin"]
 
@@ -502,6 +532,17 @@ class AgentTemplateLoader:
                 for item in prepared.workspace.files
             ],
         )
+        if command.skip_initial_session:
+            return TemplateLoadResult(
+                workflow_id=prepared.workflow_id,
+                workflow_slug=prepared.workflow_slug,
+                variant_id=prepared.variant_id,
+                revision_id=prepared.revision_id,
+                session_id=None,
+                execution_id=None,
+                input_id=None,
+                replayed=prepared.replayed,
+            )
         start_key = self._start_key(
             request_key=request_key,
             digest=prepared.resolved_source.digest,
