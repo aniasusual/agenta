@@ -1,6 +1,6 @@
-import {useState} from "react"
+import {useEffect, useState} from "react"
 
-import {isValidEmailAddress} from "@agenta/auth"
+import {getEmailSignInMode, isValidEmailAddress} from "@agenta/auth"
 import {projectPermissionQueryPrefix} from "@agenta/entities/access"
 import type {WorkspaceMember} from "@agenta/entities/organization"
 import {
@@ -9,8 +9,9 @@ import {
     inviteToWorkspace,
     removeFromWorkspace,
 } from "@agenta/entities/organization"
-import {updateUsername, useProfile} from "@agenta/entities/profile"
+import {requestPasswordReset, updateUsername, useProfile} from "@agenta/entities/profile"
 import {MembersPage} from "@agenta/settings-ui"
+import {betaDeveloperModeActiveAtom} from "@agenta/shared/state"
 import {LoadError} from "@agenta/ui/components/presentational"
 import {
     AlertDialog,
@@ -36,11 +37,14 @@ import {
     SelectValue,
 } from "@agenta/ui/ui"
 import {useMutation, useQuery, useQueryClient} from "@tanstack/react-query"
+import {useAtomValue} from "jotai"
+import {useRouter} from "next/compat/router"
 
 import {useProjectPermission} from "../context/useProjectPermission"
 
 import {InvitedLinkDialog, type InvitedLink} from "./InvitedLinkDialog"
 import {memberRole, MemberRoleCell, memberRoleLabel} from "./MemberRoleCell"
+import {ResetPasswordLinkDialog} from "./ResetPasswordLinkDialog"
 import type {SettingsTabProps} from "./settingsTabProps"
 import {useSettingsOrg} from "./useSettingsOrg"
 
@@ -60,6 +64,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
     const [error, setError] = useState<string | null>(null)
     // A role change happens on the table, not in a dialog, so its failure is said there.
     const [roleError, setRoleError] = useState<string | null>(null)
+    const [resetTarget, setResetTarget] = useState<WorkspaceMember | null>(null)
     const [invitedLink, setInvitedLink] = useState<InvitedLink | null>(null)
     const queryClient = useQueryClient()
 
@@ -67,7 +72,24 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
     // reader may do, so no control appears that the API would refuse.
     const scopeKnown = Boolean(organizationId && workspaceId)
     const canInvite = useProjectPermission(projectId, "add_new_user_to_workspace")
+    // A reset link only works where members sign in with a password; with email codes the
+    // backend has no password recipe and the request fails.
+    const passwordSignIn = getEmailSignInMode() === "password"
+    const canResetPassword = useProjectPermission(projectId, "reset_password") && passwordSignIn
     const canChangeRoles = useProjectPermission(projectId, "modify_user_roles")
+
+    // Invite Teammate lands here with inviteModal=open: open once, then drop the parameter.
+    // The compat hook is null where no router is mounted (a host that renders the tab alone).
+    const router = useRouter()
+    const inviteRequested =
+        useAtomValue(betaDeveloperModeActiveAtom) && router?.query.inviteModal === "open"
+    useEffect(() => {
+        if (!router || !inviteRequested || !scopeKnown || !canInvite) return
+        setInviteOpen(true)
+        const query = {...router.query}
+        delete query.inviteModal
+        void router.replace({pathname: router.pathname, query}, undefined, {shallow: true})
+    }, [canInvite, inviteRequested, router, scopeKnown])
     // The remove route requires the admin role itself (or the organization owner), whatever
     // permissions a custom role holds, so this reads the reader's own role.
     const signedInMember = members.find((member) => member.user.id === signedInUser?.id)
@@ -170,6 +192,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
             ownerId={ownerId}
             canInviteMembers={scopeKnown && canInvite}
             canRemoveMembers={scopeKnown && canRemove}
+            canResetPassword={canResetPassword}
             renderRoleCell={(member) => (
                 <MemberRoleCell
                     member={member}
@@ -191,6 +214,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
                 setError(null)
                 setPendingRemoval(member)
             }}
+            onResetPassword={(member) => setResetTarget(member)}
             onRenameSelf={async (_member, name) => {
                 await updateUsername(name)
                 await queryClient.invalidateQueries({queryKey: ["profile"]})
@@ -266,6 +290,12 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
             </Dialog>
 
             <InvitedLinkDialog invited={invitedLink} onClose={() => setInvitedLink(null)} />
+
+            <ResetPasswordLinkDialog
+                target={resetTarget}
+                onRequest={(member) => requestPasswordReset(member.user.id)}
+                onClose={() => setResetTarget(null)}
+            />
 
             <AlertDialog
                 open={Boolean(pendingRemoval)}

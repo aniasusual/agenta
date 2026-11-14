@@ -193,8 +193,39 @@ export {
     resolveScript,
 } from "./core"
 
+export {pickModelName} from "./core/pickModelName"
+
 // Flag query type
 export type {WorkflowQueryFlags} from "./core"
+
+// Which evaluators a list shows
+export {
+    isHumanEvaluator,
+    isManagedEvaluator,
+    selectEvaluators,
+    type EvaluatorCategory,
+    type EvaluatorEntry,
+    type EvaluatorListMode,
+} from "./core"
+
+// Which templates a create picker offers
+export {
+    ALL_EVALUATOR_TEMPLATES_TAB,
+    CREATABLE_EVALUATOR_TEMPLATE_KEYS,
+    buildEvaluatorTemplateTabs,
+    evaluatorTemplateCategories,
+    filterEvaluatorTemplates,
+    selectCreatableEvaluatorTemplates,
+    type EvaluatorTemplateTab,
+} from "./core"
+
+// The feedback fields of a human evaluator
+export {
+    CHOICE_FEEDBACK_TYPES,
+    HUMAN_FEEDBACK_TYPES,
+    NUMERIC_FEEDBACK_TYPES,
+    humanEvaluatorMetricsFromSchema,
+} from "./core"
 
 export type {
     // API parameter types
@@ -232,6 +263,7 @@ export {
     queryWorkflowRevisionsByWorkflow,
     queryWorkflowRevisionsByWorkflows,
     queryWorkflowRevisions,
+    archiveWorkflowRevision,
     type WorkflowRevisionWindowing,
     // Retrieve (single revision by ref — slug/version/id)
     retrieveWorkflowRevision,
@@ -298,6 +330,7 @@ export {
     workflowVariantsCachedListAtomFamily,
     workflowRevisionsQueryAtomFamily,
     workflowRevisionRefsByVariantAtomFamily,
+    workflowVariantNewestVersionAtomFamily,
     workflowRevisionsListDataAtomFamily,
     // Revision by workflow
     workflowRevisionsByWorkflowQueryAtomFamily,
@@ -306,6 +339,7 @@ export {
     type WorkflowListRef,
     // Single entity
     workflowQueryAtomFamily,
+    workflowIncludeArchivedAtom,
     workflowDraftAtomFamily,
     workflowBaseEntityAtomFamily,
     workflowEntityAtomFamily,
@@ -337,6 +371,7 @@ export {
     workflowLatestRevisionIdAtomFamily,
     workflowAppTypeAtomFamily,
     workflowLatestRevisionQueryAtomFamily,
+    reloadWorkflowLatestRevisionAtom,
     agTypeSchemaAtomFamily,
     // Agent icon (per-agent glyph + colour, stored on the artifact's tags)
     agentIconAtomFamily,
@@ -350,6 +385,7 @@ export {
     workflowArtifactScopedQueryAtomFamily,
     workflowVariantsScopedQueryAtomFamily,
     primeWorkflowArtifactCacheImperative,
+    primeWorkflowRevisionDetailCacheImperative,
     // Commit / Archive
     commitWorkflowRevisionAtom,
     commitWorkflowRevision,
@@ -454,6 +490,7 @@ export {
     type CreateHumanEvaluatorParams,
     type UpdateHumanEvaluatorParams,
     type HumanEvaluatorMetric,
+    type CreatedHumanEvaluator,
     // Selection config
     evaluatorSelectionConfig,
     type EvaluatorSelectionConfig,
@@ -588,3 +625,5 @@ export {
 
 export {buildKitDefaultPermission, resolveBuildKitPermissions} from "./buildKitPolicy"
 export {readAgentaTools, writeAgentaTools, type AgentaToolsMap} from "./agentaTools"
+
+export * from "./folder"
