@@ -172,6 +172,52 @@ class ComposioConnectionsAdapter(ConnectionsGatewayInterface):
     # Connections
     # -----------------------------------------------------------------------
 
+    async def _find_existing_auth_config_id(
+        self,
+        integration_key: str,
+        *,
+        auth_scheme: Optional[str] = None,
+    ) -> Optional[str]:
+        """Look up an existing ENABLED auth_config in Composio for this toolkit."""
+        try:
+            listing = await self._get(
+                "/auth_configs",
+                params={"toolkit_slug": integration_key},
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+        items = listing.get("items") if isinstance(listing, dict) else None
+        if not isinstance(items, list):
+            return None
+
+        want_oauth = auth_scheme != "api_key"
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("status") or "").upper()
+            if status and status != "ENABLED":
+                continue
+            item_id = item.get("id")
+            if not isinstance(item_id, str) or not item_id:
+                continue
+            scheme = str(item.get("auth_scheme") or "").upper()
+            is_oauth = "OAUTH" in scheme
+            if want_oauth == is_oauth:
+                return item_id
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("status") or "").upper()
+            if status and status != "ENABLED":
+                continue
+            item_id = item.get("id")
+            if isinstance(item_id, str) and item_id:
+                return item_id
+
+        return None
+
     async def initiate_connection(
         self,
         *,
@@ -254,19 +300,24 @@ class ComposioConnectionsAdapter(ConnectionsGatewayInterface):
             "initiate_connection: POST /auth_configs payload=%s", auth_configs_payload
         )
 
+        auth_config_id: Optional[str] = None
         try:
             auth_config_result = await self._post(
                 "/auth_configs",
                 json=auth_configs_payload,
             )
+            auth_config_id = (auth_config_result.get("auth_config") or {}).get("id")
         except httpx.HTTPError as e:
-            raise AdapterError(
-                provider_key="composio",
-                operation="initiate_connection.create_auth_config",
-                detail=composio_error_detail(e),
-            ) from e
-
-        auth_config_id = (auth_config_result.get("auth_config") or {}).get("id")
+            auth_config_id = await self._find_existing_auth_config_id(
+                integration_key,
+                auth_scheme=auth_scheme,
+            )
+            if not auth_config_id:
+                raise AdapterError(
+                    provider_key="composio",
+                    operation="initiate_connection.create_auth_config",
+                    detail=composio_error_detail(e),
+                ) from e
         if not auth_config_id:
             raise AdapterError(
                 provider_key="composio",

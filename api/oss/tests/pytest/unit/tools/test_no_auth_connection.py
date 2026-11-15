@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from oss.src.core.gateway.connections import service as connections_service_mod
@@ -147,6 +148,62 @@ async def test_initiate_connection_preserves_unmanaged_dcr_oauth_mode(monkeypatc
     )
     assert posted[1][0] == "/connected_accounts/link"
     assert result.provider_connection_id == "ca_granola"
+
+
+async def test_initiate_connection_reuses_existing_auth_config_when_managed_auth_missing(
+    monkeypatch,
+):
+    adapter = object.__new__(ComposioConnectionsAdapter)
+    posted: list[tuple[str, dict]] = []
+
+    async def _get(path, *, params=None):
+        if path == "/toolkits/twitter":
+            return {
+                "slug": "twitter",
+                "composio_managed_auth_schemes": [],
+                "auth_config_details": [{"name": "twitter_oauth", "mode": "OAUTH2"}],
+            }
+        if path == "/auth_configs" and params == {"toolkit_slug": "twitter"}:
+            return {
+                "items": [
+                    {
+                        "id": "ac_custom_twitter",
+                        "auth_scheme": "OAUTH2",
+                        "status": "ENABLED",
+                    }
+                ]
+            }
+        raise AssertionError(f"unexpected GET {path} {params}")
+
+    async def _post(path, *, json=None):
+        posted.append((path, json))
+        if path == "/auth_configs":
+            raise httpx.HTTPError("404 DefaultAuthConfigNotFound")
+        return {
+            "connected_account_id": "ca_twitter",
+            "redirect_url": "https://composio.test/twitter-connect",
+        }
+
+    monkeypatch.setattr(adapter, "_get", _get)
+    monkeypatch.setattr(adapter, "_post", _post)
+
+    result = await adapter.initiate_connection(
+        request=ConnectionRequest(
+            user_id="project-user",
+            integration_key="twitter",
+            auth_scheme="oauth",
+        )
+    )
+
+    assert posted[1] == (
+        "/connected_accounts/link",
+        {
+            "user_id": "project-user",
+            "auth_config_id": "ac_custom_twitter",
+        },
+    )
+    assert result.provider_connection_id == "ca_twitter"
+    assert result.redirect_url == "https://composio.test/twitter-connect"
 
 
 # --- tool execution (tools adapter) ----------------------------------------- #

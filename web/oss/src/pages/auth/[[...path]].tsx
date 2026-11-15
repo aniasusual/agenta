@@ -181,15 +181,12 @@ const Auth = () => {
         <AuthShell
             displayFontUrl={displayFontUrl}
             header={
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center">
                     <img
-                        src="/assets/logo-white1.png"
+                        src={isDark ? "/assets/80dark.png" : "/assets/80light.png"}
                         alt="80degrees"
-                        className="h-[20px] w-[20px] object-contain shrink-0"
+                        className="h-6 w-auto object-contain shrink-0"
                     />
-                    <span className="text-[15px] font-semibold tracking-tight text-foreground select-none">
-                        80degrees
-                    </span>
                 </div>
             }
             overlay={

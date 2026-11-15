@@ -184,8 +184,25 @@ export default function ConnectDrawer({
             }
         } catch (error) {
             console.error("[ConnectDrawer] create connection failed", error)
+            let serverDetail: string | null = null
+            if (error && typeof error === "object") {
+                const statusCode = "statusCode" in error ? error.statusCode : undefined
+                const body = "body" in error ? error.body : undefined
+                const detail =
+                    body && typeof body === "object" && "detail" in body ? body.detail : undefined
+                if (
+                    typeof statusCode === "number" &&
+                    statusCode >= 400 &&
+                    statusCode < 500 &&
+                    typeof detail === "string" &&
+                    detail.trim()
+                ) {
+                    serverDetail = detail.trim()
+                }
+            }
             setSubmitError(
-                "Couldn't start the connection — the server rejected it. Try again; if it keeps failing, this deployment's connections provider isn't configured.",
+                serverDetail ??
+                    "Couldn't start the connection — the server rejected it. Try again; if it keeps failing, this deployment's connections provider isn't configured.",
             )
             setLoading(false)
         }

@@ -18,23 +18,32 @@ export const SidebarLogo = ({collapsed, toggle}: {collapsed: boolean; toggle?: R
     >
         {collapsed ? (
             (toggle ?? (
-                <img
-                    src="/assets/logo-white1.png"
-                    alt="80degrees"
-                    className="size-7 shrink-0 object-contain"
-                />
+                <>
+                    <img
+                        src="/m/assets/80dark.png"
+                        alt="80degrees"
+                        className="hidden h-6 w-auto shrink-0 object-contain dark:block"
+                    />
+                    <img
+                        src="/m/assets/80light.png"
+                        alt="80degrees"
+                        className="block h-6 w-auto shrink-0 object-contain dark:hidden"
+                    />
+                </>
             ))
         ) : (
             <>
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center min-w-0">
                     <img
-                        src="/assets/logo-white1.png"
+                        src="/m/assets/80dark.png"
                         alt="80degrees"
-                        className="size-7 shrink-0 object-contain"
+                        className="hidden h-6 w-auto shrink-0 object-contain dark:block"
                     />
-                    <span className="text-[15px] font-semibold tracking-tight text-foreground select-none truncate">
-                        80degrees
-                    </span>
+                    <img
+                        src="/m/assets/80light.png"
+                        alt="80degrees"
+                        className="block h-6 w-auto shrink-0 object-contain dark:hidden"
+                    />
                 </div>
                 {toggle}
             </>
