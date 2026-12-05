@@ -31,6 +31,11 @@ import {
   serializePiGatewayMcpConfig,
 } from "../../extensions/pi-mcp.ts";
 import {
+  CRBN_WORKSPACE_BRIDGE_ENV,
+  encodeCrbnWorkspaceBridgeConfig,
+  resolveCrbnWorkspaceBridgeFromRequest,
+} from "../../extensions/crbn-workspace-bridge.ts";
+import {
   advertisedToolSpecs,
   type AdvertisedToolSpec,
 } from "../../tools/public-spec.ts";
@@ -688,6 +693,11 @@ export function buildPiExtensionEnv(
   const mcpServers = piGatewayMcpServersFromWire(request.mcpServers);
   if (mcpServers.length > 0) {
     env[PI_GATEWAY_MCP_SERVERS_ENV] = serializePiGatewayMcpConfig(mcpServers);
+  }
+  const crbnWorkspaceBridge = resolveCrbnWorkspaceBridgeFromRequest(request);
+  if (crbnWorkspaceBridge) {
+    env[CRBN_WORKSPACE_BRIDGE_ENV] =
+      encodeCrbnWorkspaceBridgeConfig(crbnWorkspaceBridge);
   }
   // Pi's own shell tool runs in the sandbox, where the runner cannot stop it; the extension gives
   // every call this timeout instead, so a command that runs too long is stopped by Pi and the

@@ -69,6 +69,11 @@ import {
   PI_GATEWAY_MCP_SERVERS_ENV,
   registerPiGatewayMcpTools,
 } from "./pi-mcp.ts";
+import {
+  CRBN_WORKSPACE_BRIDGE_ENV,
+  decodeCrbnWorkspaceBridgeConfig,
+  registerCrbnWorkspaceTools,
+} from "./crbn-workspace-bridge.ts";
 
 /** Read and delete one runner-authored turn control. Invalid bytes never poison a warm turn. */
 export function readPiTurnTraceControl(
@@ -470,6 +475,9 @@ function registerAgentaExtension(
     modelProviderOverrideRaw === undefined
       ? undefined
       : decodePiModelProviderOverride(modelProviderOverrideRaw);
+  const crbnWorkspaceBridge = decodeCrbnWorkspaceBridgeConfig(
+    env[CRBN_WORKSPACE_BRIDGE_ENV],
+  );
   // Fully inert unless Agenta wired this run (so it is safe to install globally in a
   // shared Pi agent dir — a normal `pi` session with no Agenta env does nothing).
   const traceControlPath = env[PI_TRACE_CONTROL_ENV];
@@ -489,6 +497,7 @@ function registerAgentaExtension(
   const hasCommandTimeout = Number.isFinite(commandTimeout) && commandTimeout > 0;
   if (
     !modelProviderOverride &&
+    !crbnWorkspaceBridge &&
     !hasCommandTimeout &&
     !hasTracing &&
     !hasTools &&
@@ -514,6 +523,9 @@ function registerAgentaExtension(
     });
   }
 
+  if (crbnWorkspaceBridge) {
+    registerCrbnWorkspaceTools(pi, crbnWorkspaceBridge, env, log);
+  }
   if (hasTools) registerTools(pi, env);
   if (gatewayMcpServers) {
     pi.on("before_agent_start", async () => {

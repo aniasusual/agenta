@@ -145,6 +145,7 @@ import {
   type ClaudeSystemPromptMeta,
 } from "./system-prompt-appendix.ts";
 import { platformGuidanceAppendix } from "./platform-guidance.ts";
+import { parseCrbnAgentIdentity } from "../../extensions/crbn-workspace-bridge.ts";
 import { claudeSessionOptionsMeta } from "./claude-session-options.ts";
 import {
   describeCodexSubscriptionAuthFault,
@@ -1359,20 +1360,23 @@ async function acquireEnvironmentOnce(
     //
     // The guidance rides a COPY of the plan. `plan.prompt.agentsMd` is the author's text, and the
     // rest of the run should keep seeing it that way; only the write wants the rendered form.
-    const guidance = platformGuidanceAppendix({
-      acpAgent: plan.acpAgent,
-      isPi: plan.isPi,
-      agentMountedPath: environment.agentMountedPath,
-      agentMountSkipped: !!agentMountSkipped,
-      // Mirrors prepareWorkspace's materialization split: Pi reads the immutable snapshot dir
-      // (`resolvePiSkillSnapshot`); other harnesses read `.{acpAgent}/skills/<name>`.
-      skillsPath: plan.workspace.skillDirs.length
-        ? plan.isPi
-          ? piSkillSnapshot?.dir
-          : join(plan.workspace.cwd, `.${plan.acpAgent}`, "skills")
-        : undefined,
-      toolNames: plan.tools.toolSpecs.map((spec) => spec.name),
-    });
+    const isCrbnRun = parseCrbnAgentIdentity(plan.prompt.agentsMd) !== undefined;
+    const guidance = isCrbnRun
+      ? undefined
+      : platformGuidanceAppendix({
+          acpAgent: plan.acpAgent,
+          isPi: plan.isPi,
+          agentMountedPath: environment.agentMountedPath,
+          agentMountSkipped: !!agentMountSkipped,
+          // Mirrors prepareWorkspace's materialization split: Pi reads the immutable snapshot dir
+          // (`resolvePiSkillSnapshot`); other harnesses read `.{acpAgent}/skills/<name>`.
+          skillsPath: plan.workspace.skillDirs.length
+            ? plan.isPi
+              ? piSkillSnapshot?.dir
+              : join(plan.workspace.cwd, `.${plan.acpAgent}`, "skills")
+            : undefined,
+          toolNames: plan.tools.toolSpecs.map((spec) => spec.name),
+        });
     const guidedPlan = guidance
       ? {
           ...plan,

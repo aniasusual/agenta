@@ -29,7 +29,7 @@ import type {
 } from "./pi-builtin-registry.ts";
 import { GATEWAY_CREDENTIALS_VALUE_ENV } from "./run-plan.ts";
 import { GATEWAY_PLACEHOLDER_API_KEY } from "../../extensions/model-provider-override.ts";
-
+import { isCrbnWorkspaceBridgeRun } from "../../extensions/crbn-workspace-bridge.ts";
 /**
  * The dialects Pi speaks to a custom provider: OpenAI chat completions, or Google's native
  * Gemini protocol on a gateway route that serves it (`modelConnection.protocol === "gemini"`).
@@ -66,7 +66,7 @@ export interface PiModelConfigPlan {
    */
   apiKeyEnv: typeof OPENAI_API_KEY_ENV;
   /** The exact selected model(s). v1 registers exactly one. */
-  models: Array<{ id: string }>;
+  models: Array<{ id: string; input?: string[] }>;
   /**
    * Gateway credentials use `$ENV_VAR` indirection so raw values never reach this file.
    * Absent when the connection is not gateway-routed.
@@ -511,6 +511,11 @@ export function buildPiModelConfigPlan(
     gatewayCredentials &&
     request.modelConnection?.protocol === "gemini" &&
     /\/v1\/?$/.test(baseUrl as string);
+  const supportsImageInput =
+    request.modelCapabilities?.inputModalities?.includes("image") === true ||
+    (slug as string).startsWith("crbn-") ||
+    isCrbnWorkspaceBridgeRun(request);
+
   if (native) {
     return {
       providerId: slug as string,
@@ -519,7 +524,12 @@ export function buildPiModelConfigPlan(
       baseUrl: (baseUrl as string).replace(/\/v1\/?$/, "/v1beta"),
       apiKey: GATEWAY_PLACEHOLDER_API_KEY,
       apiKeyEnv: OPENAI_API_KEY_ENV,
-      models: [{ id: modelId.replace(/^google\//, "") }],
+      models: [
+        {
+          id: modelId.replace(/^google\//, ""),
+          ...(supportsImageInput ? { input: ["text", "image"] } : {}),
+        },
+      ],
       headers: { [gatewayCredentials.header]: `$${GATEWAY_CREDENTIALS_VALUE_ENV}` },
     };
   }
@@ -537,7 +547,12 @@ export function buildPiModelConfigPlan(
       ? GATEWAY_PLACEHOLDER_API_KEY
       : `$${OPENAI_API_KEY_ENV}`,
     apiKeyEnv: OPENAI_API_KEY_ENV,
-    models: [{ id: modelId }],
+    models: [
+      {
+        id: modelId,
+        ...(supportsImageInput ? { input: ["text", "image"] } : {}),
+      },
+    ],
     ...(gatewayCredentials
       ? { headers: { [gatewayCredentials.header]: `$${GATEWAY_CREDENTIALS_VALUE_ENV}` } }
       : {}),
@@ -564,7 +579,10 @@ export function serializePiModelsJson(plan: PiModelsJsonPlan): string {
         api: plan.api,
         apiKey: plan.apiKey,
         ...(plan.headers ? { headers: plan.headers } : {}),
-        models: plan.models.map((model) => ({ id: model.id })),
+        models: plan.models.map((model) => ({
+          id: model.id,
+          ...(model.input ? { input: model.input } : {}),
+        })),
       };
   const document = { providers: { [piModelsJsonProviderId(plan)]: block } };
   return `${JSON.stringify(document, null, 2)}\n`;

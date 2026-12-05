@@ -7,8 +7,11 @@
  * runner. `timeoutMs` is public because the child relay wait needs the same per-tool budget.
  */
 import type { ResolvedToolSpec } from "../protocol.ts";
+import {
+  WORKFLOW_RELAY_GRACE_MS,
+  WORKFLOW_TOOL_CALL_TIMEOUT_MS,
+} from "./callback.ts";
 import { specInputSchema } from "./spec-schema.ts";
-
 export interface AdvertisedToolSpec {
   name: string;
   description?: string;
@@ -45,7 +48,14 @@ export function advertisedToolSpec(spec: ResolvedToolSpec): AdvertisedToolSpec {
   };
   if (spec.kind) out.kind = spec.kind;
   if (spec.render) out.render = spec.render;
-  if (spec.timeoutMs !== undefined) out.timeoutMs = spec.timeoutMs;
+  if (spec.timeoutMs !== undefined) {
+    out.timeoutMs = spec.timeoutMs;
+  } else if (
+    (spec.kind ?? "callback") === "callback" &&
+    spec.callRef?.startsWith("workflow.")
+  ) {
+    out.timeoutMs = WORKFLOW_TOOL_CALL_TIMEOUT_MS + WORKFLOW_RELAY_GRACE_MS;
+  }
   return out;
 }
 

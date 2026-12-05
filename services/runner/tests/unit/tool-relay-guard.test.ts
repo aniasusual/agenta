@@ -36,7 +36,11 @@ import {
 import { ApprovedExecutionGrants } from "../../src/responder.ts";
 import type { PermissionPlan } from "../../src/permission-plan.ts";
 import { buildRelayExecutionGuard } from "../../src/engines/sandbox_agent/relay-guard.ts";
-import { advertisedToolSpecs } from "../../src/tools/public-spec.ts";
+import {
+  WORKFLOW_RELAY_GRACE_MS,
+  WORKFLOW_TOOL_CALL_TIMEOUT_MS,
+} from "../../src/tools/callback.ts";
+import { advertisedToolSpec, advertisedToolSpecs } from "../../src/tools/public-spec.ts";
 import {
   GATEWAY_POLICY,
   RUN_TOOL_SPEC,
@@ -390,5 +394,23 @@ describe("the sandbox bundle carries no gateway secret (R14)", () => {
         );
       }
     }
+  });
+
+  it("assigns workflow.* subagent tools the full workflow timeout budget without leaking callRef", () => {
+    const advertised = advertisedToolSpec({
+      name: "outbound-prospecting-bda71e03",
+      description: "Sales subagent",
+      kind: "callback",
+      callRef: "workflow.variant.outbound-prospecting-bda71e03",
+      inputSchema: { type: "object", properties: { messages: { type: "array" } } },
+    });
+    assert.equal(
+      advertised.timeoutMs,
+      WORKFLOW_TOOL_CALL_TIMEOUT_MS + WORKFLOW_RELAY_GRACE_MS,
+    );
+    assert.ok(
+      !JSON.stringify(advertised).includes("workflow.variant"),
+      "callRef must remain stripped from advertised public spec",
+    );
   });
 });

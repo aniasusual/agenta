@@ -241,6 +241,14 @@ export async function runTurn(
   const credential =
     opts.credential ?? platformCredentialLease?.credential ?? initialCredential;
   const otlpTarget = resolveRunOtlpTarget(request, credential);
+  const liveToolCallback: ToolCallbackContext | undefined = request.toolCallback
+    ? {
+        endpoint: request.toolCallback.endpoint,
+        get authorization(): string | undefined {
+          return credential() || request.toolCallback?.authorization;
+        },
+      }
+    : undefined;
   const sessionId = env.sessionId;
   const toolRunContext = env.sessionId
     ? { ...request.runContext, session: { id: env.sessionId } }
@@ -1316,7 +1324,7 @@ export async function runTurn(
       isDaytona: plan.isDaytona,
       workspaceCwd: plan.workspace.cwd,
       sandbox: env.sandbox,
-      callback: request.toolCallback as ToolCallbackContext | undefined,
+      callback: liveToolCallback,
       runContext: request.runContext,
       permissionPlan,
       toolSpecs: plan.tools.toolSpecs,
@@ -1501,7 +1509,7 @@ export async function runTurn(
           : (deps.localRelayHost ?? localRelayHost)(),
         plan.workspace.relayDir,
         plan.tools.toolSpecs,
-        request.toolCallback as ToolCallbackContext | undefined,
+        liveToolCallback,
         toolRunContext,
         env.clientToolRelayRef.current,
         relayGuard,

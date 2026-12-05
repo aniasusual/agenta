@@ -16,6 +16,10 @@ import { attachmentCountError } from "../../sessions/attachments.ts";
 import { harnessKindOf } from "../../harness-kind.ts";
 import { CODE_TOOL_UNSUPPORTED_MESSAGE } from "../../tools/code.ts";
 import { piGatewayMcpServersFromWire } from "../../extensions/pi-mcp.ts";
+import {
+  adaptPlatformInstructionsForCrbnWorkspace,
+  isCrbnWorkspaceBridgeRun,
+} from "../../extensions/crbn-workspace-bridge.ts";
 import { reservedUserMcpNameError } from "./mcp.ts";
 import {
   permissionsFromRequest,
@@ -1097,10 +1101,13 @@ export function buildRunPlan(
   // field during the rolling deployment, but prefer the new field so a mixed request cannot
   // duplicate guidance. Both inputs remain outside session identity to preserve today's warm
   // behavior: generated guidance changes take effect on the next ordinary environment build.
-  const platformInstructions =
+  const rawPlatformInstructions =
     request.platformInstructions !== undefined
       ? request.platformInstructions.trim() || undefined
       : request.gatewayGuidance?.text?.trim() || undefined;
+  const platformInstructions = isCrbnWorkspaceBridgeRun(request)
+    ? adaptPlatformInstructionsForCrbnWorkspace(rawPlatformInstructions)
+    : rawPlatformInstructions;
   const splicePlatformInstructions = (
     authored: string | undefined,
   ): string | undefined =>

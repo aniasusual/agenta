@@ -258,6 +258,13 @@ export async function relayToolCall(
     });
   } catch (err) {
     if (err instanceof RelayTimeoutError) {
+      if (totalTimeoutMs >= 120_000) {
+        throw new Error(
+          `tool relay timed out for ${toolName} after ${Math.round(
+            totalTimeoutMs / 1000
+          )}s — the delegated workflow run may still be completing in the background. Check current session or task status before re-invoking to avoid duplicate runs.`
+        );
+      }
       throw new Error(`tool relay timed out for ${toolName}`);
     }
     throw err;

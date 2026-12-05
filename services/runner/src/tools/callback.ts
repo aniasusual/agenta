@@ -16,7 +16,12 @@ import type { GatewayCallContext } from "./gateway-policy.ts";
 export const TOOL_CALL_TIMEOUT_MS = Number(
   process.env.AGENTA_AGENT_TOOLS_TIMEOUT ?? 30000,
 );
-
+/** Per-tool budget (ms) for workflow reference subagent calls (`workflow.*`), which may run multi-hop turns. */
+export const WORKFLOW_TOOL_CALL_TIMEOUT_MS = Number(
+  process.env.AGENTA_AGENT_WORKFLOW_TOOLS_TIMEOUT ?? 1_200_000,
+);
+/** Grace window added on the child relay wait so the runner's HTTP timeout settles and writes `.res.json` first. */
+export const WORKFLOW_RELAY_GRACE_MS = 5_000;
 /** Permissive default when a resolved tool has no input schema. */
 export const EMPTY_OBJECT_SCHEMA = {
   type: "object",
@@ -200,18 +205,100 @@ export interface CallAgentaToolOptions {
   sanitizeErrorContent?: (content: string) => string;
 }
 
-function callbackFetchTimeoutMs(timeoutMs: number | undefined): number {
+export function callbackFetchTimeoutMs(
+  timeoutMs: number | undefined,
+  callRef?: string,
+): number {
   // A positive spec timeout caps the server-side child run. The host fetch gets
   // a short grace window so digest/span work produced after the child ceiling
   // is not lost to an abort at the same deadline.
-  return timeoutMs && timeoutMs > 0 ? timeoutMs + 10_000 : TOOL_CALL_TIMEOUT_MS;
+  if (timeoutMs && timeoutMs > 0) return timeoutMs + 10_000;
+  if (callRef?.startsWith("workflow.")) return WORKFLOW_TOOL_CALL_TIMEOUT_MS;
+  return TOOL_CALL_TIMEOUT_MS;
 }
-
 /**
  * One /tools/call round-trip. Returns the result text; throws on failure. Callers turn a
  * throw into a tool-error result so the model loop continues rather than crashing the run.
  * An optional caller `signal` is combined with the per-tool timeout.
  */
+interface ToolCallEnvelope {
+  call?: {
+    data?: { content?: unknown };
+    status?: { code?: string; message?: string | null };
+  };
+}
+
+async function readWorkflowNdjsonResponse(
+  response: Response,
+  callRef: string,
+): Promise<ToolCallEnvelope> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    return {};
+  }
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let totalBytes = 0;
+  let terminalCall: ToolCallEnvelope | undefined;
+  const processLine = (rawLine: string): void => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let frame: Record<string, unknown>;
+    try {
+      frame = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (frame.kind === "heartbeat") {
+      return;
+    }
+    if (frame.kind === "error") {
+      const errStatus = typeof frame.status === "number" ? frame.status : 502;
+      const errDetail = typeof frame.detail === "string" ? frame.detail : "";
+      console.error(
+        `tool call ${callRef} stream returned HTTP ${errStatus}: ${errDetail.slice(0, 500)}`,
+      );
+      throw new Error(`tool call ${callRef} failed: HTTP ${errStatus}`);
+    }
+    if (frame.kind === "result" && frame.call && typeof frame.call === "object") {
+      terminalCall = { call: frame.call as ToolCallEnvelope["call"] };
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_RAW_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIdx = buffer.indexOf("\n");
+        while (newlineIdx !== -1) {
+          const line = buffer.slice(0, newlineIdx);
+          buffer = buffer.slice(newlineIdx + 1);
+          processLine(line);
+          newlineIdx = buffer.indexOf("\n");
+        }
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+
+  if (terminalCall === undefined) {
+    throw new Error(`tool call ${callRef} failed: stream closed without result`);
+  }
+  return terminalCall;
+}
+
 export async function callAgentaTool(
   endpoint: string,
   authorization: string | undefined,
@@ -220,20 +307,21 @@ export async function callAgentaTool(
   args: unknown,
   options: CallAgentaToolOptions = {},
 ): Promise<string> {
+  const isWorkflowCall =
+    callRef.startsWith("workflow.") || callRef.startsWith("workflow__");
   const headers: Record<string, string> = {
     "content-type": "application/json",
+    ...(isWorkflowCall ? { accept: "application/x-ndjson, application/json" } : {}),
   };
   if (authorization) headers["authorization"] = authorization;
   if (options.runKind) headers["x-agenta-run-kind"] = options.runKind;
 
   const timeoutSignal = AbortSignal.timeout(
-    callbackFetchTimeoutMs(options.timeoutMs),
+    callbackFetchTimeoutMs(options.timeoutMs, callRef),
   );
-  const anyOf = (AbortSignal as any).any;
-  const combined =
-    options.signal && typeof anyOf === "function"
-      ? anyOf([options.signal, timeoutSignal])
-      : timeoutSignal;
+  const combined = options.signal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : timeoutSignal;
 
   const dbg = process.env.AGENTA_RUNNER_DEBUG_TOOLS ? console.error : undefined;
   dbg?.(
@@ -265,30 +353,46 @@ export async function callAgentaTool(
     );
   }
 
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (response.ok && contentType.includes("application/x-ndjson")) {
+    const parsedStream = await readWorkflowNdjsonResponse(response, callRef);
+    const content = parsedStream.call?.data?.content;
+    const status = parsedStream.call?.status;
+    const detail =
+      typeof content === "string"
+        ? content
+        : content != null
+          ? JSON.stringify(content)
+          : "";
+    if (status?.code === "STATUS_CODE_ERROR") {
+      const reason = options.sanitizeErrorContent
+        ? options.sanitizeErrorContent(detail)
+        : detail;
+      throw new Error(
+        reason || status?.message || `tool call ${callRef} failed`,
+      );
+    }
+    return capToolResultText(
+      detail,
+      MAX_GATEWAY_RESULT_BYTES,
+      GATEWAY_RESULT_STEERING_MESSAGE,
+    );
+  }
+
   const { text: bodyText } = await readBoundedResponseText(response);
   dbg?.(
     `[tool-call] <- ${callRef} HTTP ${response.status} body=${bodyText.slice(0, 300)}`,
   );
   if (!response.ok) {
-    // Keep the upstream response body server-side; the model gets only the status code
-    // (mirrors tools/direct.ts). A non-2xx here is an infrastructure/config fault — a
-    // correctable tool failure arrives as 200 + STATUS_CODE_ERROR and is surfaced below.
     console.error(
       `tool call ${callRef} returned HTTP ${response.status}: ${bodyText.slice(0, 500)}`,
     );
     throw new Error(`tool call ${callRef} failed: HTTP ${response.status}`);
   }
 
-  // ToolCallResponse -> { call: { data: { content }, status } }. `content` is the
-  // execution result serialized as a JSON string; hand it to the model, capped (an
-  // uncapped result — e.g. a discover_tools dump — is otherwise handed back verbatim).
-  //
-  // THE TRY WRAPS THE PARSE AND NOTHING ELSE, ON PURPOSE. It used to wrap the whole block, so a
-  // `throw` below would have been caught by its own fallback and turned back into a success. The
-  // narrow scope is what lets a failure leave this function as a failure.
-  let parsed: any;
+  let parsed: ToolCallEnvelope | undefined;
   try {
-    parsed = JSON.parse(bodyText);
+    parsed = JSON.parse(bodyText) as ToolCallEnvelope;
   } catch {
     return capToolResultText(
       bodyText,

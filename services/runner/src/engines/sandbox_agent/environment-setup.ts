@@ -21,6 +21,7 @@ import { buildDaemonEnv, resolveDaemonBinary } from "./daemon.ts";
 import { classifyRunError, conciseError } from "./errors.ts";
 import { signSessionMountCredentials, type MountCredentials } from "./mount.ts";
 import { PI_MODEL_PROVIDER_OVERRIDE_ENV } from "../../extensions/model-provider-override.ts";
+import { isCrbnWorkspaceBridgeRun } from "../../extensions/crbn-workspace-bridge.ts";
 import {
   buildPiExtensionEnv,
   configurePiSessionWorkspace,
@@ -109,10 +110,11 @@ export async function prepareEnvironmentSetup(
   }
 
   const artifactId = request.runContext?.workflow?.artifact?.id?.trim();
+  const usesCrbnWorkspaceBridge = isCrbnWorkspaceBridgeRun(request);
   const signAgentMount =
     deps.signAgentMountCredentials ?? signAgentMountCredentials;
   const agentMountCreds: MountCredentials | null =
-    artifactId && runCred
+    !usesCrbnWorkspaceBridge && artifactId && runCred
       ? await signAgentMount(artifactId, {
           apiBase: apiBase(),
           authorization: runCred,
@@ -120,8 +122,8 @@ export async function prepareEnvironmentSetup(
           signal,
         })
       : null;
-  // A workflow-artifact run expects an agent mount; same structured degrade signal when unsigned.
-  if (artifactId && !agentMountCreds) {
+  // A workflow-artifact run expects an agent mount unless it uses the direct CRBN workspace bridge.
+  if (!usesCrbnWorkspaceBridge && artifactId && !agentMountCreds) {
     logger(
       `mount degraded kind=agent_mount cause=sign_returned_no_mount artifact=${artifactId}`,
     );
