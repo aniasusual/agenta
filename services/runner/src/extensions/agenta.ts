@@ -475,10 +475,13 @@ function registerAgentaExtension(
     modelProviderOverrideRaw === undefined
       ? undefined
       : decodePiModelProviderOverride(modelProviderOverrideRaw);
-  const crbnWorkspaceBridge = decodeCrbnWorkspaceBridgeConfig(
-    env[CRBN_WORKSPACE_BRIDGE_ENV],
-  );
-  // Fully inert unless Agenta wired this run (so it is safe to install globally in a
+  const rawCrbnBridgeEnv = env[CRBN_WORKSPACE_BRIDGE_ENV];
+  const crbnWorkspaceBridge = decodeCrbnWorkspaceBridgeConfig(rawCrbnBridgeEnv);
+  if (rawCrbnBridgeEnv && rawCrbnBridgeEnv.trim() && !crbnWorkspaceBridge) {
+    log(
+      `error: ${CRBN_WORKSPACE_BRIDGE_ENV} is set but malformed or missing required fields (url, project, token/tokenEnv)`
+    );
+  }
   // shared Pi agent dir — a normal `pi` session with no Agenta env does nothing).
   const traceControlPath = env[PI_TRACE_CONTROL_ENV];
   const hasTracing = !!traceControlPath;

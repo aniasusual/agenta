@@ -79,29 +79,37 @@ export function resolveCrbnWorkspaceBridgeFromRequest(
     (c) => c?.binding?.kind === "environment" && c.binding.name === "CRBN_WORKSPACE_BRIDGE"
   );
   if (explicitBinding?.value) {
+    let parsed: Record<string, unknown>;
     try {
-      const parsed = JSON.parse(explicitBinding.value) as Record<string, unknown>;
-      const url = typeof parsed.url === "string" ? parsed.url.trim() : "";
-      const project =
-        (typeof parsed.project === "string" ? parsed.project.trim() : "") ||
-        identity?.project ||
-        "";
-      const token = typeof parsed.token === "string" ? parsed.token.trim() : "";
-      const agentId =
-        (typeof parsed.agentId === "string" ? parsed.agentId.trim() : "") ||
-        identity?.role ||
-        "ops";
-      if (url && project && token) {
-        return {
-          url: toWorkspaceToolEndpoint(url),
-          project,
-          agentId,
-          token,
-        };
-      }
-    } catch {
-      // Fall through to identity + gateway derivation
+      parsed = JSON.parse(explicitBinding.value) as Record<string, unknown>;
+    } catch (err) {
+      throw new Error(
+        `Invalid JSON in CRBN_WORKSPACE_BRIDGE credential: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
     }
+    const url = typeof parsed?.url === "string" ? parsed.url.trim() : "";
+    const project =
+      (typeof parsed?.project === "string" ? parsed.project.trim() : "") ||
+      identity?.project ||
+      "";
+    const token = typeof parsed?.token === "string" ? parsed.token.trim() : "";
+    const agentId =
+      (typeof parsed?.agentId === "string" ? parsed.agentId.trim() : "") ||
+      identity?.role ||
+      "ops";
+    if (!url || !project || !token) {
+      throw new Error(
+        "Incomplete CRBN_WORKSPACE_BRIDGE credential: 'url', 'project', and 'token' are required."
+      );
+    }
+    return {
+      url: toWorkspaceToolEndpoint(url),
+      project,
+      agentId,
+      token,
+    };
   }
 
   // 2. Derive from CRBN_AGENT_IDENTITY + CRBN Model Gateway / operator bridge env
@@ -752,10 +760,13 @@ function walkSkillFiles(dirAbs: string, baseAbs: string, acc: string[] = []): st
   let entries: fs.Dirent[] = [];
   try {
     entries = fs.readdirSync(dirAbs, { withFileTypes: true });
-  } catch {
-    return acc;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return acc;
+    }
+    throw err;
   }
-  entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const full = path.join(dirAbs, entry.name);
@@ -920,8 +931,9 @@ export function tryExecuteLocalSkillSnapshotTool(
         !posixRel.startsWith("..") &&
         !fs.existsSync(path.join(resolvedRoot, segments[0]!))
       ) {
-        params.path = `skills/${posixRel}`;
-        return undefined;
+        return {
+          __delegateRewritePath: `skills/${posixRel}`,
+        } as unknown as { content: LocalToolBlock[]; details: Record<string, unknown> };
       }
       throw new Error(`ENOENT: Skill file not found: ${rawPath}`);
     }
@@ -1033,8 +1045,13 @@ export function registerCrbnWorkspaceTools(
       promptGuidelines: [...spec.guidelines],
       parameters: spec.parameters as never,
       async execute(toolCallId: string, params: unknown, signal?: AbortSignal) {
-        const localSkillResult = tryExecuteLocalSkillSnapshotTool(spec.name, params, env);
-        if (localSkillResult) {
+        const localSkillResult = tryExecuteLocalSkillSnapshotTool(spec.name, params, env) as
+          | ({ content: LocalToolBlock[]; details: Record<string, unknown> } & {
+              __delegateRewritePath?: string;
+            })
+          | undefined;
+        const delegatedRewritePath = localSkillResult?.__delegateRewritePath;
+        if (localSkillResult && delegatedRewritePath === undefined) {
           return localSkillResult;
         }
 
@@ -1050,6 +1067,7 @@ export function registerCrbnWorkspaceTools(
         type BridgeEnvelope = {
           ok?: boolean;
           isError?: boolean;
+          offline?: boolean;
           error?: unknown;
           asyncJob?: {
             jobId: string;
@@ -1065,14 +1083,15 @@ export function registerCrbnWorkspaceTools(
 
         const postBridgeFrame = async (
           payloadObj: Record<string, unknown>,
-          frameSignal?: AbortSignal
-        ): Promise<{ status: number; okHttp: boolean; data: BridgeEnvelope | null }> => {
+          frameSignal?: AbortSignal,
+          allowRetry = false
+        ): Promise<{ status: number; okHttp: boolean; data: BridgeEnvelope | null; rawBody: string }> => {
           const hopTimeout = AbortSignal.timeout(SINGLE_HOP_RPC_TIMEOUT_MS);
           const combinedSig = frameSignal
             ? AbortSignal.any([frameSignal, hopTimeout])
             : hopTimeout;
           const serializedBody = JSON.stringify(payloadObj);
-          const retryDelaysMs = [300, 700];
+          const retryDelaysMs = allowRetry ? [300, 700] : [];
           let response: Response | undefined;
           let lastFetchErr: unknown;
 
@@ -1108,18 +1127,28 @@ export function registerCrbnWorkspaceTools(
             );
           }
 
-          const data = (await response.json().catch(() => null)) as BridgeEnvelope | null;
-          return { status: response.status, okHttp: response.ok, data };
+          const rawBody = await response.text().catch(() => "");
+          let data: BridgeEnvelope | null = null;
+          if (rawBody.trim()) {
+            try {
+              data = JSON.parse(rawBody) as BridgeEnvelope;
+            } catch {
+              data = null;
+            }
+          }
+          return { status: response.status, okHttp: response.ok, data, rawBody };
         };
 
         const idempotencyKey = `${config.project}:${config.agentId}:${toolCallId}`;
+        const isReadOnlyIdempotentTool =
+          spec.name === "read" || spec.name === "ls" || spec.name === "find" || spec.name === "grep";
 
         const cancelRemoteJob = async (ref: {
           jobId?: string;
           idempotencyKey?: string;
         }): Promise<void> => {
           try {
-            await fetch(config.url, {
+            const cancelRes = await fetch(config.url, {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
@@ -1138,19 +1167,39 @@ export function registerCrbnWorkspaceTools(
               }),
               signal: AbortSignal.timeout(5_000),
             });
-          } catch {}
+            if (!cancelRes.ok) {
+              log(
+                `warning: __job_cancel returned HTTP ${cancelRes.status} for ${
+                  ref.jobId ?? ref.idempotencyKey ?? "unknown"
+                }`
+              );
+            }
+          } catch (cancelErr) {
+            log(
+              `warning: failed to cancel remote workspace job (${
+                ref.jobId ?? ref.idempotencyKey ?? "unknown"
+              }): ${cancelErr instanceof Error ? cancelErr.message : String(cancelErr)}`
+            );
+          }
         };
 
         const totalDeadline = Date.now() + ASYNC_MEDIA_JOB_DEADLINE_MS;
+        const rawInputObj =
+          params && typeof params === "object"
+            ? { ...(params as Record<string, unknown>) }
+            : {};
+        if (delegatedRewritePath !== undefined) {
+          rawInputObj.path = delegatedRewritePath;
+        }
 
-        let frame: { status: number; okHttp: boolean; data: BridgeEnvelope | null };
+        let frame: { status: number; okHttp: boolean; data: BridgeEnvelope | null; rawBody: string };
         try {
           frame = await postBridgeFrame(
             {
               project: config.project,
               agentId: config.agentId,
               tool: spec.name,
-              input: params && typeof params === "object" ? params : {},
+              input: rawInputObj,
               ...(supportsAsyncJob
                 ? {
                     acceptAsyncJob: true,
@@ -1158,7 +1207,8 @@ export function registerCrbnWorkspaceTools(
                   }
                 : {}),
             },
-            signal
+            signal,
+            supportsAsyncJob || isReadOnlyIdempotentTool
           );
         } catch (err) {
           if (supportsAsyncJob && signal?.aborted) {
@@ -1167,8 +1217,11 @@ export function registerCrbnWorkspaceTools(
           throw err;
         }
 
-        while (frame.okHttp && frame.data?.asyncJob?.status === "running") {
-          const activeJobId = frame.data.asyncJob.jobId;
+        let activeJobId = frame.data?.asyncJob?.jobId;
+        let transientPollFailures = 0;
+        const maxTransientPollFailures = 3;
+
+        while (activeJobId && frame.data?.asyncJob?.status === "running") {
           if (signal?.aborted) {
             await cancelRemoteJob({ jobId: activeJobId, idempotencyKey });
             throw new Error(`Workspace tool '${spec.name}' aborted.`);
@@ -1187,36 +1240,74 @@ export function registerCrbnWorkspaceTools(
           };
           signal?.addEventListener("abort", onAbort, { once: true });
           try {
-            frame = await postBridgeFrame(
+            const nextFrame = await postBridgeFrame(
               {
                 project: config.project,
                 agentId: config.agentId,
                 tool: "__job_poll",
                 input: { jobId: activeJobId, waitMs: pollWaitMs },
               },
-              signal
+              signal,
+              true
             );
-          } catch (err) {
-            if (signal?.aborted) {
-              await cancelRemoteJob({ jobId: activeJobId, idempotencyKey });
+            const isTransientGatewayBlip =
+              !signal?.aborted &&
+              (nextFrame.status === 502 ||
+                nextFrame.status === 503 ||
+                nextFrame.status === 504 ||
+                nextFrame.data?.offline === true);
+            if (isTransientGatewayBlip && transientPollFailures < maxTransientPollFailures) {
+              transientPollFailures++;
+              await new Promise((r) => setTimeout(r, 800 * transientPollFailures));
+              continue;
             }
+            transientPollFailures = 0;
+            frame = nextFrame;
+            if (!frame.okHttp || frame.data?.isError || frame.data?.ok !== true) {
+              await cancelRemoteJob({ jobId: activeJobId, idempotencyKey });
+              break;
+            }
+          } catch (err) {
+            if (!signal?.aborted && transientPollFailures < maxTransientPollFailures) {
+              transientPollFailures++;
+              await new Promise((r) => setTimeout(r, 800 * transientPollFailures));
+              continue;
+            }
+            await cancelRemoteJob({ jobId: activeJobId, idempotencyKey });
             throw err;
           } finally {
             signal?.removeEventListener("abort", onAbort);
           }
         }
 
-        const { status: httpStatus, okHttp, data } = frame;
-        if (!okHttp || !data || data.isError || data.ok === false) {
+        const { status: httpStatus, okHttp, data, rawBody } = frame;
+        const jobFailedOrCancelled =
+          data?.asyncJob?.status === "failed" || data?.asyncJob?.status === "cancelled";
+        if (
+          !okHttp ||
+          !data ||
+          data.isError ||
+          data.ok !== true ||
+          Boolean(data.error) ||
+          jobFailedOrCancelled
+        ) {
           const firstText = Array.isArray(data?.content)
             ? data.content.find((c): c is { type: "text"; text: string } => c.type === "text")?.text
             : undefined;
+          const rawSnippet =
+            !data && rawBody.trim()
+              ? rawBody.replace(/\s+/g, " ").trim().slice(0, 280)
+              : "";
           const errMsg =
             firstText ||
             (typeof data?.error === "string"
               ? data.error
               : data?.error && typeof data.error === "object" && "message" in data.error
               ? String(data.error.message)
+              : rawSnippet
+              ? `Workspace tool '${spec.name}' failed (HTTP ${httpStatus}): ${rawSnippet}`
+              : jobFailedOrCancelled
+              ? `Workspace tool '${spec.name}' ${data?.asyncJob?.status}.`
               : `Workspace tool '${spec.name}' failed (HTTP ${httpStatus}).`);
           throw new Error(errMsg);
         }
@@ -1231,5 +1322,7 @@ export function registerCrbnWorkspaceTools(
       },
     });
   }
-  log(`registered 7 CRBN workspace tool(s) -> ${config.url} (project=${config.project})`);
+  log(
+    `registered ${specs.length} CRBN workspace tool(s) -> ${config.url} (project=${config.project})`
+  );
 }

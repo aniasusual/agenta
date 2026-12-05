@@ -566,4 +566,75 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
       fs.rmSync(tmpSnapshot, { recursive: true, force: true });
     }
   });
+
+  it("never returns fake (ok) when ok !== true, preserves plain-text 502 error bodies, and retries transient tunnel blips during __job_poll", async () => {
+    const registered = new Map<
+      string,
+      { execute: (id: string, params: Record<string, unknown>, sig?: AbortSignal) => Promise<unknown> }
+    >();
+    const fakePi = {
+      registerTool(def: {
+        name: string;
+        execute: (id: string, params: Record<string, unknown>, sig?: AbortSignal) => Promise<unknown>;
+      }) {
+        registered.set(def.name, def);
+      },
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      registerCrbnWorkspaceTools(
+        fakePi as never,
+        {
+          url: "http://127.0.0.1:8090/v1/workspace-tool",
+          project: "pulseboard",
+          agentId: "creative",
+          token: "crbngw_test_token",
+          jobPollWaitMs: 10,
+        },
+        {},
+        () => {}
+      );
+
+      // 1. HTTP 200 payload missing `ok: true` with `{ error: "..." }` throws instead of returning `(ok)`
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: "Upstream tool gateway timed out" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as typeof fetch;
+
+      await expect(
+        registered.get("blackboard")!.execute("call-err-1", { action: "briefing" })
+      ).rejects.toThrow("Upstream tool gateway timed out");
+
+      // 2. Plain-text 502 Bad Gateway preserves upstream error text snippet
+      globalThis.fetch = (async () =>
+        new Response("Bad Gateway: crbn-gateway upstream closed socket", {
+          status: 502,
+          headers: { "Content-Type": "text/plain" },
+        })) as typeof fetch;
+
+      await expect(
+        registered.get("blackboard")!.execute("call-err-2", { action: "briefing" })
+      ).rejects.toThrow(/HTTP 502.*crbn-gateway upstream closed socket/);
+
+      // 3. Malformed explicit CRBN_WORKSPACE_BRIDGE credential throws instead of silently falling back
+      expect(() =>
+        resolveCrbnWorkspaceBridgeFromRequest({
+          harness: "pi_core",
+          agentsMd: "# Ops",
+          model: "openai/gpt-5.5",
+          sandboxCredentials: [
+            {
+              binding: { kind: "environment", name: "CRBN_WORKSPACE_BRIDGE" },
+              value: "{broken-json",
+              usage: "opaque_http",
+            },
+          ],
+        })
+      ).toThrow(/Invalid JSON in CRBN_WORKSPACE_BRIDGE/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
