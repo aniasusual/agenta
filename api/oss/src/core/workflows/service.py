@@ -1,197 +1,57 @@
 import asyncio
 import copy
 import json
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import (
-    Any,
-    AsyncIterator,
-    Awaitable,
-    Callable,
-    Dict,
-    Optional,
-    List,
-    Mapping,
-    Protocol,
-    Tuple,
-    Union,
     TYPE_CHECKING,
+    Any,
+    Optional,
+    Protocol,
 )
+from urllib.parse import urlparse
+from uuid import UUID, uuid4
+
+import httpx
+
 from oss.src.core.access.dtos import RunEnvelope
 from oss.src.core.access.service import get_access_service
 from oss.src.core.access.types import MissingPrincipal
 from oss.src.core.account_choices.claims import sign_run_accounts
 from oss.src.core.account_choices.items import user_items_of_revision
 from oss.src.core.git.dtos import RevisionGrouping
-from urllib.parse import urlparse
-from uuid import UUID, uuid4
-
-import httpx
 
 if TYPE_CHECKING:
-    from oss.src.core.environments.service import EnvironmentsService
     from oss.src.core.embeds.service import EmbedsService
+    from oss.src.core.environments.service import EnvironmentsService
     from oss.src.core.triggers.interfaces import TriggersDAOInterface
 
-from oss.src.utils.logging import get_module_logger
-from oss.src.utils.caching import get_cache, invalidate_cache, set_cache
-from oss.src.utils.env import env
-from oss.src.utils.helpers import parse_url
-from oss.src.core.gateways.dtos import no_cookie_jar
-from oss.src.core.gateways.egress import EgressRefusedError, open_egress
-from oss.src.core.events.utils import publish_revision_event
-
+from agenta.sdk.agents import (
+    HarnessKind,
+    InvalidHarnessKindError,
+    validate_agent_instructions,
+)
+from agenta.sdk.agents import (
+    InvalidAgentInstructionsError as AgentInstructionsShapeError,
+)
+from agenta.sdk.agents.fold import fold as fold_agent_events
+from agenta.sdk.agents.fold import trim_to_trailing_unit
+from agenta.sdk.decorators.running import (
+    WorkflowRequestData,
+    WorkflowServiceBatchResponse,
+    WorkflowServiceRequest,
+    WorkflowServiceStatus,
+    WorkflowServiceStreamResponse,
+)
 from agenta.sdk.engines.running.utils import (
     infer_flags_from_data,
-    infer_url_from_uri,
     infer_outputs_schema,
+    infer_url_from_uri,
     normalize_snippet_data,
     parse_uri,
     retrieve_interface,
 )
 from agenta.sdk.engines.tracing.propagation import inject
-from agenta.sdk.agents import (
-    HarnessKind,
-    InvalidHarnessKindError,
-    InvalidAgentInstructionsError as AgentInstructionsShapeError,
-    validate_agent_instructions,
-)
-
-from oss.src.core.sessions.watch.interfaces import SessionsWatchPublisherInterface
-from oss.src.core.shared.dtos import Reference, Windowing
-from oss.src.core.shared.exceptions import (
-    EntityCreationConflict,
-    EntityCreationIdempotencyConflict,
-)
-from oss.src.core.shared.idempotency import (
-    idempotent_workflow_slug,
-    resource_identity,
-    request_key_hash,
-)
-from oss.src.core.git.dtos import (
-    ArtifactCreate,
-    ArtifactEdit,
-    ArtifactQuery,
-    ArtifactFork,
-    RetrievalInfo,
-    #
-    VariantCreate,
-    VariantEdit,
-    VariantQuery,
-    VariantFork,
-    #
-    Revision,
-    RevisionCreate,
-    RevisionEdit,
-    RevisionQuery,
-    RevisionCommit,
-    RevisionsLog,
-)
-from oss.src.core.git.utils import build_retrieval_info
-from oss.src.core.workflows.dtos import (
-    AGENT_REFERENCE_KEYS,
-    JsonSchemas,
-    ResolvedTarget,
-    WorkflowArtifactFlags,
-    WorkflowArtifactQueryFlags,
-    WorkflowVariantFlags,
-    WorkflowRevisionFlags,
-    WorkflowRevisionQueryFlags,
-    WorkflowFlags,
-    #
-    Workflow,
-    WorkflowCreate,
-    WorkflowEdit,
-    WorkflowQuery,
-    WorkflowVariantFork,
-    WorkflowRevisionsLog,
-    #
-    WorkflowVariant,
-    WorkflowVariantCreate,
-    WorkflowVariantEdit,
-    WorkflowVariantQuery,
-    #
-    WorkflowRevision,
-    WorkflowRevisionCreate,
-    WorkflowRevisionEdit,
-    WorkflowRevisionQuery,
-    WorkflowRevisionCommit,
-    WorkflowRevisionData,
-    #
-    CommitWarning,
-    CommitOutcome,
-    ConfigReadOutcome,
-    DeltaResolution,
-    #
-    SimpleWorkflow,
-    SimpleWorkflowCreateResult,
-    SimpleWorkflowFlags,
-    SimpleWorkflowQueryFlags,
-    SimpleWorkflowData,
-    SimpleWorkflowCreate,
-    SimpleWorkflowEdit,
-    SimpleWorkflowQuery,
-    #
-    WorkflowServiceRequest,
-    WorkflowServiceBatchResponse,
-    WorkflowServiceStreamResponse,
-)
-from oss.src.core.git.types import (
-    InlineResolveInvalid,
-    RevisionConflict,
-    RevisionUnchanged,
-    VariantForkError,
-    validate_revision_refs_sufficient,
-    validate_variant_refs_sufficient,
-    needs_default_variant_resolution,
-    validate_retrieve_refs_consistent,
-)
-from oss.src.core.workflows.change_set import (
-    ChangeSetError,
-    Reason,
-    apply_change_set,
-)
-from oss.src.core.workflows.read_config import (
-    ReadConfigError,
-    clamp_max_bytes,
-    project_config,
-)
-from oss.src.core.workflows.commit_support import (
-    PLATFORM_TOOL_REJECTION,
-    derive_commit_message,
-    find_platform_tool_entries,
-    normalize_operations,
-)
-from oss.src.core.workflows.build_kit import BUILD_KIT_WORKFLOW_SLUG
-from oss.src.core.workflows.interfaces import (
-    StaticWorkflowProvider,
-    WorkflowsDAOInterface,
-)
-from oss.src.core.sessions.types import SessionReference
-from oss.src.core.sharing.dtos import (
-    OWNERLESS_PROJECT_POLICY,
-    AccessPolicy,
-    AgentReadScope,
-    Visibility,
-)
-from oss.src.core.sharing.service import invalidate_sharing_caches
-from oss.src.core.workflows.static_catalog import normalize_static_version
-from oss.src.core.workflows.dtos import WorkflowServiceDetachedResponse
-from oss.src.core.workflows.types import (
-    AgentReferenceUnresolved,
-    InvalidAgentHarnessError,
-    InvalidAgentConnectionError,
-    InvalidAgentInstructionsError,
-    StaticWorkflowSlug,
-    WorkflowServiceUrlMissing,
-    WorkflowDetachedStartFailed,
-    WorkflowDetachedStartNeverSent,
-    WorkflowDetachedStartRejected,
-    service_failure_status,
-    answered_by_service,
-    detached_start_never_sent,
-    transport_never_sent,
-    is_static_workflow_slug,
-)
 
 # Resolution is now handled by EmbedsService
 from oss.src.core.embeds.dtos import (
@@ -209,17 +69,140 @@ from oss.src.core.embeds.utils import (
     find_snippet_embeds,
     find_string_embeds,
 )
-
+from oss.src.core.events.utils import publish_revision_event
+from oss.src.core.gateways.dtos import no_cookie_jar
+from oss.src.core.gateways.egress import EgressRefusedError, open_egress
+from oss.src.core.git.dtos import (
+    ArtifactCreate,
+    ArtifactEdit,
+    ArtifactFork,
+    ArtifactQuery,
+    RetrievalInfo,
+    Revision,
+    RevisionCommit,
+    RevisionCreate,
+    RevisionEdit,
+    RevisionQuery,
+    RevisionsLog,
+    VariantCreate,
+    VariantEdit,
+    VariantFork,
+    VariantQuery,
+)
+from oss.src.core.git.types import (
+    InlineResolveInvalid,
+    RevisionConflict,
+    RevisionUnchanged,
+    VariantForkError,
+    needs_default_variant_resolution,
+    validate_retrieve_refs_consistent,
+    validate_revision_refs_sufficient,
+    validate_variant_refs_sufficient,
+)
+from oss.src.core.git.utils import build_retrieval_info
+from oss.src.core.sessions.types import SessionReference
+from oss.src.core.sessions.watch.interfaces import SessionsWatchPublisherInterface
+from oss.src.core.shared.dtos import Reference, Windowing
+from oss.src.core.shared.exceptions import (
+    EntityCreationConflict,
+    EntityCreationIdempotencyConflict,
+)
+from oss.src.core.shared.idempotency import (
+    idempotent_workflow_slug,
+    request_key_hash,
+    resource_identity,
+)
+from oss.src.core.sharing.dtos import (
+    OWNERLESS_PROJECT_POLICY,
+    AccessPolicy,
+    AgentReadScope,
+    Visibility,
+)
+from oss.src.core.sharing.service import invalidate_sharing_caches
+from oss.src.core.workflows.build_kit import BUILD_KIT_WORKFLOW_SLUG
+from oss.src.core.workflows.change_set import (
+    ChangeSetError,
+    Reason,
+    apply_change_set,
+)
+from oss.src.core.workflows.commit_support import (
+    PLATFORM_TOOL_REJECTION,
+    derive_commit_message,
+    find_platform_tool_entries,
+    normalize_operations,
+)
+from oss.src.core.workflows.dtos import (
+    AGENT_REFERENCE_KEYS,
+    CommitOutcome,
+    CommitWarning,
+    ConfigReadOutcome,
+    DeltaResolution,
+    JsonSchemas,
+    ResolvedTarget,
+    SimpleWorkflow,
+    SimpleWorkflowCreate,
+    SimpleWorkflowCreateResult,
+    SimpleWorkflowData,
+    SimpleWorkflowEdit,
+    SimpleWorkflowFlags,
+    SimpleWorkflowQuery,
+    SimpleWorkflowQueryFlags,
+    Workflow,
+    WorkflowArtifactFlags,
+    WorkflowArtifactQueryFlags,
+    WorkflowCreate,
+    WorkflowEdit,
+    WorkflowFlags,
+    WorkflowQuery,
+    WorkflowRevision,
+    WorkflowRevisionCommit,
+    WorkflowRevisionCreate,
+    WorkflowRevisionData,
+    WorkflowRevisionEdit,
+    WorkflowRevisionFlags,
+    WorkflowRevisionQuery,
+    WorkflowRevisionQueryFlags,
+    WorkflowRevisionsLog,
+    WorkflowServiceDetachedResponse,
+    WorkflowVariant,
+    WorkflowVariantCreate,
+    WorkflowVariantEdit,
+    WorkflowVariantFlags,
+    WorkflowVariantFork,
+    WorkflowVariantQuery,
+)
+from oss.src.core.workflows.interfaces import (
+    StaticWorkflowProvider,
+    WorkflowsDAOInterface,
+)
+from oss.src.core.workflows.read_config import (
+    ReadConfigError,
+    clamp_max_bytes,
+    project_config,
+)
+from oss.src.core.workflows.static_catalog import normalize_static_version
+from oss.src.core.workflows.types import (
+    AgentReferenceUnresolved,
+    InvalidAgentConnectionError,
+    InvalidAgentHarnessError,
+    InvalidAgentInstructionsError,
+    StaticWorkflowSlug,
+    WorkflowDetachedStartFailed,
+    WorkflowDetachedStartNeverSent,
+    WorkflowDetachedStartRejected,
+    WorkflowServiceUrlMissing,
+    answered_by_service,
+    detached_start_never_sent,
+    is_static_workflow_slug,
+    service_failure_status,
+    transport_never_sent,
+)
 from oss.src.middlewares.auth import SECRET_RESOLVE_GRANT, sign_secret_token
 from oss.src.services.db_manager import get_project_by_id
-
-from agenta.sdk.decorators.running import (
-    WorkflowServiceRequest,  # noqa: F811
-    WorkflowServiceBatchResponse,  # noqa: F811
-    WorkflowServiceStreamResponse,  # noqa: F811
-    WorkflowRequestData,
-    WorkflowServiceStatus,
-)
+from oss.src.utils.caching import get_cache, invalidate_cache, set_cache
+from oss.src.utils.env import env
+from oss.src.utils.helpers import parse_url
+from oss.src.utils.logging import get_module_logger
 
 log = get_module_logger(__name__)
 
@@ -243,14 +226,14 @@ class RevisionConflictError(Exception):
         *,
         base_revision_id: str,
         current_revision_id: str,
-        current_revision_version: Optional[str] = None,
+        current_revision_version: str | None = None,
     ) -> None:
         super().__init__("The workflow head changed. No revision was committed.")
         self.base_revision_id = base_revision_id
         self.current_revision_id = current_revision_id
         self.current_revision_version = current_revision_version
 
-    def to_detail(self) -> Dict[str, Any]:
+    def to_detail(self) -> dict[str, Any]:
         """The canonical agent-actionable envelope. See `api/AGENTS.md`.
 
         NOT retryable, which is a correction. Replaying this exact request cannot succeed:
@@ -259,7 +242,7 @@ class RevisionConflictError(Exception):
         `next_step`. Marking it retryable told a small model to send the same stale bytes
         again.
         """
-        details: Dict[str, Any] = {
+        details: dict[str, Any] = {
             "base_revision_id": self.base_revision_id,
             "current_revision_id": self.current_revision_id,
         }
@@ -277,7 +260,7 @@ class RevisionConflictError(Exception):
         }
 
 
-def _reject_unreadable_harness_kind(data: Optional[dict]) -> None:
+def _reject_unreadable_harness_kind(data: dict | None) -> None:
     """Refuse a commit whose agent template names a harness that does not exist.
 
     Deliberately narrow. It reads ONE field, and only when the commit actually carries it, so
@@ -386,7 +369,7 @@ def _validate_persisted_shape(data: dict) -> None:
     WorkflowRevisionData(**data)
 
 
-def _effective_port(parsed) -> Optional[int]:
+def _effective_port(parsed) -> int | None:
     """The port a parsed URL dials, with the scheme default filled in."""
     try:
         port = parsed.port
@@ -409,7 +392,7 @@ _AGENT_REFERENCE_ORDER = (
 )
 
 
-def _artifact_id_of_references(references: Optional[dict]) -> Optional[UUID]:
+def _artifact_id_of_references(references: dict | None) -> UUID | None:
     """The agent a run's references name by artifact id, for its account choices, when
     the request already carried its revision (so nothing was resolved here). No read: an
     agent named only by revision, variant or slug gets no account choices, and its
@@ -449,41 +432,40 @@ class WorkflowsService:
         self,
         *,
         workflows_dao: WorkflowsDAOInterface,
-        #
         environments_service: Optional["EnvironmentsService"] = None,  # type: ignore
         embeds_service: Optional["EmbedsService"] = None,  # type: ignore
-        static_catalog: Optional[StaticWorkflowProvider] = None,
-        watch_publisher: Optional[SessionsWatchPublisherInterface] = None,
+        static_catalog: StaticWorkflowProvider | None = None,
+        watch_publisher: SessionsWatchPublisherInterface | None = None,
     ):
         self.workflows_dao = workflows_dao
         self.environments_service = environments_service
         self.embeds_service = embeds_service
         self.static_catalog = static_catalog
         self._watch = watch_publisher
-        self._session_continuation_resumer: Optional[
-            Callable[..., Awaitable[Optional[str]]]
-        ] = None
+        self._session_continuation_resumer: (
+            Callable[..., Awaitable[str | None]] | None
+        ) = None
         # Reads the session row's name and whether the session already has a turn. Injected
         # rather than constructed here for the same reason the continuation resumer is: this
         # service owns workflows, and the sessions services live above it.
-        self._session_context_resolver: Optional[
-            Callable[..., Awaitable[tuple[Optional[str], bool]]]
-        ] = None
+        self._session_context_resolver: (
+            Callable[..., Awaitable[tuple[str | None, bool]]] | None
+        ) = None
         # Archiving an agent pauses the triggers that target it. Set by the composition
         # root that serves the archive routes (the triggers DAO is built after this
         # service there).
-        self._triggers_dao: Optional["TriggersDAOInterface"] = None
+        self._triggers_dao: TriggersDAOInterface | None = None
 
     def set_triggers_dao(self, triggers_dao: "TriggersDAOInterface") -> None:
         self._triggers_dao = triggers_dao
 
     def set_session_continuation_resumer(
-        self, callback: Callable[..., Awaitable[Optional[str]]]
+        self, callback: Callable[..., Awaitable[str | None]]
     ) -> None:
         self._session_continuation_resumer = callback
 
     def set_session_context_resolver(
-        self, callback: Callable[..., Awaitable[tuple[Optional[str], bool]]]
+        self, callback: Callable[..., Awaitable[tuple[str | None, bool]]]
     ) -> None:
         self._session_context_resolver = callback
 
@@ -509,7 +491,7 @@ class WorkflowsService:
     def _artifact_cache_key(artifact_id: UUID) -> str:
         return str(artifact_id)
 
-    def _reject_static_slug(self, slug: Optional[str]) -> None:
+    def _reject_static_slug(self, slug: str | None) -> None:
         """Reject a user-supplied slug in the reserved static namespace.
 
         Static workflows are served from code by the catalogue; a user must not be able to
@@ -556,8 +538,8 @@ class WorkflowsService:
         *,
         project_id: UUID,
         artifact_id: UUID,
-        include_archived: Optional[bool] = True,
-    ) -> Optional[Workflow]:
+        include_archived: bool | None = True,
+    ) -> Workflow | None:
         workflow = await get_cache(
             namespace="artifact",
             project_id=str(project_id),
@@ -602,7 +584,7 @@ class WorkflowsService:
         )
 
     @classmethod
-    def _dump_flags(cls, flags: Optional[object]) -> dict:
+    def _dump_flags(cls, flags: object | None) -> dict:
         if not flags:
             return {}
 
@@ -619,7 +601,7 @@ class WorkflowsService:
         return {}
 
     @classmethod
-    def _dump_stored_flags(cls, flags: Optional[object]) -> dict:
+    def _dump_stored_flags(cls, flags: object | None) -> dict:
         if not flags:
             return {}
 
@@ -637,7 +619,7 @@ class WorkflowsService:
         return cls._scrub_server_owned_flags(dumped)
 
     @classmethod
-    def _dump_stored_revision_flags(cls, flags: Optional[object]) -> dict:
+    def _dump_stored_revision_flags(cls, flags: object | None) -> dict:
         return {
             key: value
             for key, value in cls._dump_stored_flags(flags).items()
@@ -647,7 +629,7 @@ class WorkflowsService:
     @classmethod
     def _split_workflow_flag_values(
         cls,
-        flags: Optional[object],
+        flags: object | None,
     ) -> tuple[dict, dict]:
         flag_values = cls._dump_flags(flags)
         artifact_flag_values = {
@@ -665,8 +647,8 @@ class WorkflowsService:
     @classmethod
     def _artifact_flags_from_any(
         cls,
-        flags: Optional[object],
-    ) -> Optional[WorkflowArtifactFlags]:
+        flags: object | None,
+    ) -> WorkflowArtifactFlags | None:
         artifact_flag_values, _ = cls._split_workflow_flag_values(flags)
         return (
             WorkflowArtifactFlags(**artifact_flag_values)
@@ -677,8 +659,8 @@ class WorkflowsService:
     @classmethod
     def _artifact_query_flags_from_any(
         cls,
-        flags: Optional[object],
-    ) -> Optional[WorkflowArtifactQueryFlags]:
+        flags: object | None,
+    ) -> WorkflowArtifactQueryFlags | None:
         artifact_flag_values, _ = cls._split_workflow_flag_values(flags)
         return (
             WorkflowArtifactQueryFlags(**artifact_flag_values)
@@ -689,8 +671,8 @@ class WorkflowsService:
     @classmethod
     def _revision_flags_from_any(
         cls,
-        flags: Optional[object],
-    ) -> Optional[WorkflowRevisionFlags]:
+        flags: object | None,
+    ) -> WorkflowRevisionFlags | None:
         _, revision_flag_values = cls._split_workflow_flag_values(flags)
         return (
             WorkflowRevisionFlags(**revision_flag_values)
@@ -701,8 +683,8 @@ class WorkflowsService:
     @classmethod
     def _revision_query_flags_from_any(
         cls,
-        flags: Optional[object],
-    ) -> Optional[WorkflowRevisionQueryFlags]:
+        flags: object | None,
+    ) -> WorkflowRevisionQueryFlags | None:
         _, revision_flag_values = cls._split_workflow_flag_values(flags)
         return (
             WorkflowRevisionQueryFlags(**revision_flag_values)
@@ -714,9 +696,9 @@ class WorkflowsService:
     def _merge_workflow_flags(
         cls,
         *,
-        artifact_flags: Optional[object],
-        revision_flags: Optional[object],
-    ) -> Optional[WorkflowRevisionFlags]:
+        artifact_flags: object | None,
+        revision_flags: object | None,
+    ) -> WorkflowRevisionFlags | None:
         merged_flag_values = {
             **cls._split_workflow_flag_values(artifact_flags)[0],
             **cls._split_workflow_flag_values(revision_flags)[1],
@@ -730,8 +712,8 @@ class WorkflowsService:
     def _matches_requested_flags(
         cls,
         *,
-        actual_flags: Optional[object],
-        requested_flags: Optional[object],
+        actual_flags: object | None,
+        requested_flags: object | None,
     ) -> bool:
         if not requested_flags:
             return True
@@ -749,13 +731,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         variant: WorkflowVariant,
-        include_archived: Optional[bool] = True,
+        include_archived: bool | None = True,
     ) -> WorkflowVariant:
         workflow = await self.fetch_workflow(
             project_id=project_id,
-            #
             workflow_ref=Reference(id=variant.workflow_id),
-            #
             include_archived=include_archived,
         )
 
@@ -778,8 +758,8 @@ class WorkflowsService:
         *,
         project_id: UUID,
         revision: WorkflowRevision,
-        include_archived: Optional[bool] = True,
-        workflow: Optional[Workflow] = None,
+        include_archived: bool | None = True,
+        workflow: Workflow | None = None,
     ) -> WorkflowRevision:
         if revision.data and not revision.data.url and revision.data.uri:
             path = infer_url_from_uri(revision.data.uri)
@@ -805,9 +785,7 @@ class WorkflowsService:
         if workflow is None:
             workflow = await self.fetch_workflow(
                 project_id=project_id,
-                #
                 workflow_ref=Reference(id=revision.workflow_id),
-                #
                 include_archived=include_archived,
             )
 
@@ -829,9 +807,7 @@ class WorkflowsService:
     def _validate_execution_reference_families(
         *,
         request: WorkflowServiceRequest,
-    ) -> tuple[
-        Optional[str], Optional[Reference], Optional[Reference], Optional[Reference]
-    ]:
+    ) -> tuple[str | None, Reference | None, Reference | None, Reference | None]:
         """Returns the caller's family name and its (artifact, variant, revision) refs.
 
         The family name matters to the caller because the resolved references are written
@@ -883,7 +859,7 @@ class WorkflowsService:
     def _get_revision_data(
         *,
         request: WorkflowServiceRequest,
-    ) -> Optional[WorkflowRevisionData]:
+    ) -> WorkflowRevisionData | None:
         revision = request.data.revision if request.data else None
         if not revision:
             return None
@@ -897,8 +873,8 @@ class WorkflowsService:
     @staticmethod
     def _get_service_url(
         *,
-        revision_data: Optional[WorkflowRevisionData],
-    ) -> Optional[str]:
+        revision_data: WorkflowRevisionData | None,
+    ) -> str | None:
         if revision_data is None:
             return None
 
@@ -915,7 +891,7 @@ class WorkflowsService:
         return parse_url(url).rstrip("/")
 
     @staticmethod
-    def _is_platform_service_url(url: Optional[str]) -> bool:
+    def _is_platform_service_url(url: str | None) -> bool:
         """Whether ``url`` is under the operator's own ``AGENTA_SERVICES_URL``.
 
         A revision's ``url`` is tenant data. Only a URL under the configured services base
@@ -952,7 +928,7 @@ class WorkflowsService:
         return target.path == base_path or target.path.startswith(base_path + "/")
 
     @staticmethod
-    def _service_grants(service_url: Optional[str]) -> Optional[List[str]]:
+    def _service_grants(service_url: str | None) -> list[str] | None:
         """The grants a credential sent to ``service_url`` may carry."""
         if WorkflowsService._is_platform_service_url(service_url):
             return [SECRET_RESOLVE_GRANT]
@@ -984,7 +960,8 @@ class WorkflowsService:
         url: str,
         credentials: str,
         payload: dict,
-    ) -> tuple[httpx.Response, Optional[dict]]:
+        timeout_s: float = 60.0,
+    ) -> tuple[httpx.Response, dict | None]:
         headers = inject(
             {
                 "Authorization": credentials,
@@ -1001,7 +978,7 @@ class WorkflowsService:
         # Redirects are never followed: a 3xx would re-point a credentialed request at a
         # host nothing checked.
         async with httpx.AsyncClient(
-            timeout=60.0,
+            timeout=timeout_s,
             follow_redirects=False,
             cookies=no_cookie_jar(),
         ) as client:
@@ -1022,6 +999,142 @@ class WorkflowsService:
             body = None
 
         return response, body
+
+    @staticmethod
+    async def _post_service_ndjson_folded(
+        *,
+        url: str,
+        credentials: str,
+        payload: dict,
+        timeout_s: float = 300.0,
+        trim: bool = False,
+    ) -> WorkflowServiceBatchResponse:
+        headers = inject(
+            {
+                "Authorization": credentials,
+                "Content-Type": "application/json",
+                "Accept": "application/x-ndjson",
+            }
+        )
+
+        target_url, target_headers, extensions = await WorkflowsService._open_service(
+            url=url,
+            headers=headers,
+        )
+
+        stream_timeout = httpx.Timeout(
+            connect=30.0, read=timeout_s, write=30.0, pool=30.0
+        )
+
+        async with (
+            httpx.AsyncClient(
+                timeout=stream_timeout,
+                follow_redirects=False,
+                cookies=no_cookie_jar(),
+            ) as client,
+            client.stream(
+                "POST",
+                target_url,
+                json=payload,
+                headers=target_headers,
+                extensions=extensions,
+            ) as response,
+        ):
+            if response.status_code == 406:
+                await response.aread()
+                batch_res, batch_body = await WorkflowsService._post_service_json(
+                    url=url,
+                    credentials=credentials,
+                    payload=payload,
+                    timeout_s=timeout_s,
+                )
+                return WorkflowsService._coerce_invoke_response(
+                    response=batch_res,
+                    body=batch_body,
+                )
+
+            content_type = (response.headers.get("content-type") or "").lower()
+            if (
+                response.status_code < 200
+                or response.status_code >= 300
+                or "application/json" in content_type
+            ):
+                await response.aread()
+                parsed_body = None
+                try:
+                    candidate = response.json()
+                    if isinstance(candidate, dict):
+                        parsed_body = candidate
+                except ValueError:
+                    parsed_body = None
+                return WorkflowsService._coerce_invoke_response(
+                    response=response,
+                    body=parsed_body,
+                )
+
+            trace_id = response.headers.get("x-ag-trace-id")
+            span_id = response.headers.get("x-ag-span-id")
+            events: list[dict] = []
+            stream_error_message: str | None = None
+
+            async for raw_line in response.aiter_lines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if record.get("type") == "error":
+                    err_data = record.get("data")
+                    if isinstance(err_data, dict):
+                        msg = (
+                            err_data.get("message")
+                            or "Workflow stream reported an error."
+                        )
+                        code_slug = err_data.get("code")
+                        stream_error_message = (
+                            f"{msg} ({code_slug})" if code_slug else str(msg)
+                        )
+                    else:
+                        stream_error_message = "Workflow stream reported an error."
+                    continue
+                if "type" in record:
+                    events.append(record)
+
+            if stream_error_message is not None:
+                return WorkflowServiceBatchResponse.model_validate(
+                    {
+                        **({"trace_id": trace_id} if trace_id else {}),
+                        **({"span_id": span_id} if span_id else {}),
+                        "status": {
+                            "code": 500,
+                            "type": "https://agenta.ai/docs/errors#v1:api:workflow-service-invoke-error",
+                            "message": stream_error_message,
+                        },
+                    }
+                )
+
+            folded = fold_agent_events(events)
+            out_messages = folded["messages"]
+            if trim:
+                out_messages = trim_to_trailing_unit(out_messages)
+            outputs: dict = {"messages": out_messages}
+            if folded.get("stop_reason") is not None:
+                outputs["stop_reason"] = folded["stop_reason"]
+            if folded.get("pending_interaction") is not None:
+                outputs["pending_interaction"] = folded["pending_interaction"]
+
+            return WorkflowServiceBatchResponse.model_validate(
+                {
+                    **({"trace_id": trace_id} if trace_id else {}),
+                    **({"span_id": span_id} if span_id else {}),
+                    "status": {"code": 200},
+                    "data": {"outputs": outputs},
+                }
+            )
 
     @staticmethod
     async def _stream_service_started(
@@ -1158,7 +1271,7 @@ class WorkflowsService:
         )
 
     @staticmethod
-    def _detached_start_failure(record: dict) -> Optional[str]:
+    def _detached_start_failure(record: dict) -> str | None:
         """Read an explicit failure out of the FIRST record, in either wire vocabulary.
 
         Two producers can answer this stream and they do not share a vocabulary.
@@ -1203,7 +1316,7 @@ class WorkflowsService:
     def _coerce_invoke_response(
         *,
         response: httpx.Response,
-        body: Optional[dict],
+        body: dict | None,
     ) -> WorkflowServiceBatchResponse:
         payload = dict(body or {})
 
@@ -1235,7 +1348,7 @@ class WorkflowsService:
         *,
         project_id: UUID,
         request: WorkflowServiceRequest,
-    ) -> Optional[ResolvedTarget]:
+    ) -> ResolvedTarget | None:
         """Resolve the request's references to one revision, once, and leave the
         revision on the request, so the invoke runs the target that was checked.
         `None` when nothing resolves. `archived` is true when the target's artifact is
@@ -1283,8 +1396,8 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        references: Optional[List[SessionReference]],
-    ) -> Optional[UUID]:
+        references: list[SessionReference] | None,
+    ) -> UUID | None:
         """The artifact id of the agent `references` name: the most specific key of
         `AGENT_REFERENCE_KEYS` (revision, then variant, then artifact, in the
         `workflow` and `application` families; `environment` last, resolved to its
@@ -1296,7 +1409,7 @@ class WorkflowsService:
         Raises `AgentReferenceUnresolved` when such a key is present and nothing
         resolves (unknown, deleted, archived, or in another project)."""
 
-        by_key: Dict[str, SessionReference] = {}
+        by_key: dict[str, SessionReference] = {}
         for reference in references or []:
             if reference.key in AGENT_REFERENCE_KEYS and reference.key not in by_key:
                 by_key[reference.key] = reference
@@ -1324,7 +1437,7 @@ class WorkflowsService:
     @staticmethod
     def _most_specific_agent_reference(
         by_key: Mapping[str, Any],
-    ) -> Optional[Tuple[str, Reference]]:
+    ) -> tuple[str, Reference] | None:
         """The most specific present key of `_AGENT_REFERENCE_ORDER` in `by_key`, with
         its level. `None` when no such key is present. Raises
         `AgentReferenceUnresolved` when that key has neither id nor slug: a less
@@ -1355,7 +1468,7 @@ class WorkflowsService:
             raise AgentReferenceUnresolved()
         return artifact_id
 
-    def _static_artifact_id(self, reference: SessionReference) -> Optional[UUID]:
+    def _static_artifact_id(self, reference: SessionReference) -> UUID | None:
         """A static (code-defined) workflow has no row; its synthetic artifact id."""
 
         if self.static_catalog is None:
@@ -1447,7 +1560,7 @@ class WorkflowsService:
         *,
         project_id: UUID,
         request: WorkflowServiceRequest,
-    ) -> Optional[WorkflowRevision]:
+    ) -> WorkflowRevision | None:
         """The revision a request's references and selector resolve to, or None."""
         return await self._ensure_request_revision(
             project_id=project_id, request=request
@@ -1458,7 +1571,7 @@ class WorkflowsService:
         *,
         project_id: UUID,
         request: WorkflowServiceRequest,
-    ) -> Optional[WorkflowRevision]:
+    ) -> WorkflowRevision | None:
         """Embed the resolved revision in the request. A request that already carries
         one is not resolved again. Returns the revision it resolved, else `None`."""
 
@@ -1476,7 +1589,7 @@ class WorkflowsService:
             workflow_revision_ref,
         ) = self._validate_execution_reference_families(request=request)
         workflow_revision = None
-        retrieval_info: Optional[RetrievalInfo] = None
+        retrieval_info: RetrievalInfo | None = None
         selector_key = (
             request.selector.get("key")
             if isinstance(request.selector, dict)
@@ -1531,7 +1644,7 @@ class WorkflowsService:
         *,
         request: WorkflowServiceRequest,
         family: str,
-        retrieval_info: Optional[RetrievalInfo],
+        retrieval_info: RetrievalInfo | None,
     ) -> None:
         """Put the references this resolution actually used back onto the request.
 
@@ -1605,15 +1718,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_create: WorkflowCreate,
-        #
-        workflow_id: Optional[UUID] = None,
-        #
+        workflow_id: UUID | None = None,
         platform_meta: bool = False,
-        #
-        access: Optional[AccessPolicy] = None,
-    ) -> Optional[Workflow]:
+        access: AccessPolicy | None = None,
+    ) -> Workflow | None:
         """`access` is the policy the ownership rule gave the request. A declared
         agent (`flags.is_agent`) with an owner gets its `agent_access` row in the
         artifact's own transaction; anything else gets no row (project-visible,
@@ -1646,12 +1755,9 @@ class WorkflowsService:
             artifact = await self.workflows_dao.create_agent_artifact(
                 project_id=project_id,
                 user_id=user_id,
-                #
                 artifact_create=artifact_create,
                 access=access,
-                #
                 artifact_id=workflow_id,
-                #
                 platform_meta=platform_meta,
             )
             applied = access
@@ -1659,11 +1765,8 @@ class WorkflowsService:
             artifact = await self.workflows_dao.create_artifact(
                 project_id=project_id,
                 user_id=user_id,
-                #
                 artifact_create=artifact_create,
-                #
                 artifact_id=workflow_id,
-                #
                 platform_meta=platform_meta,
             )
             applied = OWNERLESS_PROJECT_POLICY
@@ -1691,11 +1794,9 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        #
         workflow_ref: Reference,
-        #
-        include_archived: Optional[bool] = True,
-    ) -> Optional[Workflow]:
+        include_archived: bool | None = True,
+    ) -> Workflow | None:
         if workflow_ref.id:
             workflow = await self._get_cached_workflow(
                 project_id=project_id,
@@ -1708,9 +1809,7 @@ class WorkflowsService:
 
         artifact = await self.workflows_dao.fetch_artifact(
             project_id=project_id,
-            #
             artifact_ref=workflow_ref,
-            #
             include_archived=include_archived,
         )
 
@@ -1731,16 +1830,12 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_edit: WorkflowEdit,
-        #
         platform_meta: bool = False,
-    ) -> Optional[Workflow]:
+    ) -> Workflow | None:
         current_artifact = await self.workflows_dao.fetch_artifact(
             project_id=project_id,
-            #
             artifact_ref=Reference(id=workflow_edit.id),
-            #
             include_archived=False,
         )
         if not current_artifact:
@@ -1766,9 +1861,7 @@ class WorkflowsService:
         artifact = await self.workflows_dao.edit_artifact(
             project_id=project_id,
             user_id=user_id,
-            #
             artifact_edit=artifact_edit,
-            #
             platform_meta=platform_meta,
         )
 
@@ -1803,15 +1896,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         read_scope: AgentReadScope,
-        #
-        workflow_query: Optional[WorkflowQuery] = None,
-        #
-        workflow_refs: Optional[List[Reference]] = None,
-        #
-        include_archived: Optional[bool] = None,
-        #
-        windowing: Optional[Windowing] = None,
-    ) -> List[Workflow]:
+        workflow_query: WorkflowQuery | None = None,
+        workflow_refs: list[Reference] | None = None,
+        include_archived: bool | None = None,
+        windowing: Windowing | None = None,
+    ) -> list[Workflow]:
         artifact_query = (
             ArtifactQuery(
                 **workflow_query.model_dump(
@@ -1840,15 +1929,10 @@ class WorkflowsService:
 
         artifacts = await self.workflows_dao.query_artifacts(
             project_id=project_id,
-            #
             artifact_query=artifact_query,
-            #
             artifact_refs=workflow_refs,
-            #
             include_archived=include_archived,
-            #
             windowing=windowing,
-            #
             read_scope=read_scope,
         )
 
@@ -1872,13 +1956,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_id: UUID,
-    ) -> Optional[Workflow]:
+    ) -> Workflow | None:
         artifact = await self.workflows_dao.archive_artifact(
             project_id=project_id,
             user_id=user_id,
-            #
             artifact_id=workflow_id,
         )
 
@@ -1929,13 +2011,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_id: UUID,
-    ) -> Optional[Workflow]:
+    ) -> Workflow | None:
         artifact = await self.workflows_dao.unarchive_artifact(
             project_id=project_id,
             user_id=user_id,
-            #
             artifact_id=workflow_id,
         )
 
@@ -1958,9 +2038,8 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_variant_create: WorkflowVariantCreate,
-    ) -> Optional[WorkflowVariant]:
+    ) -> WorkflowVariant | None:
         self._reject_static_slug(workflow_variant_create.slug)
 
         _variant_create = VariantCreate(
@@ -1974,7 +2053,6 @@ class WorkflowsService:
         variant = await self.workflows_dao.create_variant(
             project_id=project_id,
             user_id=user_id,
-            #
             variant_create=_variant_create,
         )
 
@@ -1993,22 +2071,18 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        #
-        workflow_ref: Optional[Reference] = None,
-        workflow_variant_ref: Optional[Reference] = None,
-        #
-        include_archived: Optional[bool] = True,
-    ) -> Optional[WorkflowVariant]:
+        workflow_ref: Reference | None = None,
+        workflow_variant_ref: Reference | None = None,
+        include_archived: bool | None = True,
+    ) -> WorkflowVariant | None:
         validate_variant_refs_sufficient(
             variant_ref=workflow_variant_ref,
             entity_type="workflow",
         )
         variant = await self.workflows_dao.fetch_variant(
             project_id=project_id,
-            #
             artifact_ref=workflow_ref,
             variant_ref=workflow_variant_ref,
-            #
             include_archived=include_archived,
         )
 
@@ -2029,9 +2103,8 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_variant_edit: WorkflowVariantEdit,
-    ) -> Optional[WorkflowVariant]:
+    ) -> WorkflowVariant | None:
         _variant_edit = VariantEdit(
             **workflow_variant_edit.model_dump(
                 mode="json",
@@ -2043,7 +2116,6 @@ class WorkflowsService:
         variant = await self.workflows_dao.edit_variant(
             project_id=project_id,
             user_id=user_id,
-            #
             variant_edit=_variant_edit,
         )
 
@@ -2063,16 +2135,12 @@ class WorkflowsService:
         *,
         project_id: UUID,
         read_scope: AgentReadScope,
-        #
-        workflow_variant_query: Optional[WorkflowVariantQuery] = None,
-        #
-        workflow_refs: Optional[List[Reference]] = None,
-        workflow_variant_refs: Optional[List[Reference]] = None,
-        #
-        include_archived: Optional[bool] = None,
-        #
-        windowing: Optional[Windowing] = None,
-    ) -> List[WorkflowVariant]:
+        workflow_variant_query: WorkflowVariantQuery | None = None,
+        workflow_refs: list[Reference] | None = None,
+        workflow_variant_refs: list[Reference] | None = None,
+        include_archived: bool | None = None,
+        windowing: Windowing | None = None,
+    ) -> list[WorkflowVariant]:
         _variant_query = (
             VariantQuery(
                 **workflow_variant_query.model_dump(
@@ -2087,16 +2155,11 @@ class WorkflowsService:
 
         variants = await self.workflows_dao.query_variants(
             project_id=project_id,
-            #
             variant_query=_variant_query,
-            #
             artifact_refs=workflow_refs,
             variant_refs=workflow_variant_refs,
-            #
             include_archived=include_archived,
-            #
             windowing=windowing,
-            #
             read_scope=read_scope,
         )
 
@@ -2126,11 +2189,10 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_variant_fork: WorkflowVariantFork,
         workflow_variant_ref: Reference,
-        workflow_revision_ref: Optional[Reference] = None,
-    ) -> Optional[WorkflowVariant]:
+        workflow_revision_ref: Reference | None = None,
+    ) -> WorkflowVariant | None:
         self._reject_static_slug(workflow_variant_fork.slug)
 
         source_variant = await self.fetch_workflow_variant(
@@ -2140,7 +2202,7 @@ class WorkflowsService:
         if not source_variant:
             raise VariantForkError("Fork source variant could not be resolved.")
 
-        source_revision_id: Optional[UUID] = None
+        source_revision_id: UUID | None = None
         if workflow_revision_ref is not None:
             source_revision = await self.fetch_workflow_revision(
                 project_id=project_id,
@@ -2164,7 +2226,6 @@ class WorkflowsService:
         variant = await self.workflows_dao.fork_variant(
             project_id=project_id,
             user_id=user_id,
-            #
             artifact_fork=_artifact_fork,
         )
 
@@ -2184,13 +2245,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_variant_id: UUID,
-    ) -> Optional[WorkflowVariant]:
+    ) -> WorkflowVariant | None:
         variant = await self.workflows_dao.archive_variant(
             project_id=project_id,
             user_id=user_id,
-            #
             variant_id=workflow_variant_id,
         )
 
@@ -2210,13 +2269,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_variant_id: UUID,
-    ) -> Optional[WorkflowVariant]:
+    ) -> WorkflowVariant | None:
         variant = await self.workflows_dao.unarchive_variant(
             project_id=project_id,
             user_id=user_id,
-            #
             variant_id=workflow_variant_id,
         )
 
@@ -2238,9 +2295,8 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_revision_create: WorkflowRevisionCreate,
-    ) -> Optional[WorkflowRevision]:
+    ) -> WorkflowRevision | None:
         self._reject_static_slug(workflow_revision_create.slug)
         self._reject_non_embeddable_workflow_embeds(
             getattr(workflow_revision_create, "data", None)
@@ -2261,7 +2317,6 @@ class WorkflowsService:
         revision = await self.workflows_dao.create_revision(
             project_id=project_id,
             user_id=user_id,
-            #
             revision_create=_revision_create,
         )
 
@@ -2277,7 +2332,7 @@ class WorkflowsService:
         )
 
     @staticmethod
-    def _ref_is_static(ref: Optional[Reference]) -> bool:
+    def _ref_is_static(ref: Reference | None) -> bool:
         return ref is not None and is_static_workflow_slug(ref.slug)
 
     @staticmethod
@@ -2287,7 +2342,7 @@ class WorkflowsService:
     def _non_embeddable_static_workflow_slug(
         self,
         ref: Reference,
-    ) -> Optional[str]:
+    ) -> str | None:
         if ref.slug == BUILD_KIT_WORKFLOW_SLUG:
             return BUILD_KIT_WORKFLOW_SLUG
 
@@ -2303,7 +2358,7 @@ class WorkflowsService:
 
     def _reject_non_embeddable_workflow_embeds(
         self,
-        data: Optional[WorkflowRevisionData],
+        data: WorkflowRevisionData | None,
     ) -> None:
         if not data:
             return
@@ -2326,7 +2381,7 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        data: Optional[WorkflowRevisionData],
+        data: WorkflowRevisionData | None,
     ) -> None:
         """Refuse an embed whose refs name two different workflows (one slug, another's
         id). Stored, it would fail every run of the revision that carries it."""
@@ -2347,7 +2402,7 @@ class WorkflowsService:
             workflows_service=self,
         )
 
-        async def check(refs: Dict[str, Reference]) -> None:
+        async def check(refs: dict[str, Reference]) -> None:
             try:
                 await resolve(refs)
             except EmbedReferenceInconsistentError:
@@ -2373,7 +2428,7 @@ class WorkflowsService:
                 checks.append(check(refs))
         await asyncio.gather(*checks)
 
-    def _ref_has_static_id(self, ref: Optional[Reference]) -> bool:
+    def _ref_has_static_id(self, ref: Reference | None) -> bool:
         return (
             ref is not None
             and self.static_catalog is not None
@@ -2383,10 +2438,10 @@ class WorkflowsService:
     def _resolve_static_revision(
         self,
         *,
-        workflow_ref: Optional[Reference],
-        workflow_variant_ref: Optional[Reference],
-        workflow_revision_ref: Optional[Reference],
-    ) -> tuple[bool, Optional[WorkflowRevision]]:
+        workflow_ref: Reference | None,
+        workflow_variant_ref: Reference | None,
+        workflow_revision_ref: Reference | None,
+    ) -> tuple[bool, WorkflowRevision | None]:
         """Resolve a static-namespace reference to a synthetic catalogue revision.
 
         Returns ``(is_static, revision)``. When ``is_static`` is True the reference is in the
@@ -2437,10 +2492,10 @@ class WorkflowsService:
     def _lookup_static_revision(
         self,
         *,
-        workflow_ref: Optional[Reference],
-        workflow_variant_ref: Optional[Reference],
-        workflow_revision_ref: Optional[Reference],
-    ) -> Optional[WorkflowRevision]:
+        workflow_ref: Reference | None,
+        workflow_variant_ref: Reference | None,
+        workflow_revision_ref: Reference | None,
+    ) -> WorkflowRevision | None:
         # Slug refs first (the revision ref pins a version), then id-only refs. A revision-level
         # slug resolves to its version; artifact / variant to latest. retrieve_revision dispatches.
         if self._ref_is_static(workflow_revision_ref):
@@ -2469,9 +2524,9 @@ class WorkflowsService:
     def _static_refs_consistent(
         *,
         revision: WorkflowRevision,
-        workflow_ref: Optional[Reference],
-        workflow_variant_ref: Optional[Reference],
-        workflow_revision_ref: Optional[Reference],
+        workflow_ref: Reference | None,
+        workflow_variant_ref: Reference | None,
+        workflow_revision_ref: Reference | None,
     ) -> bool:
         """Whether every supplied ref agrees with the resolved static revision.
 
@@ -2503,13 +2558,11 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        #
-        workflow_ref: Optional[Reference] = None,
-        workflow_variant_ref: Optional[Reference] = None,
-        workflow_revision_ref: Optional[Reference] = None,
-        #
-        include_archived: Optional[bool] = True,
-    ) -> Optional[WorkflowRevision]:
+        workflow_ref: Reference | None = None,
+        workflow_variant_ref: Reference | None = None,
+        workflow_revision_ref: Reference | None = None,
+        include_archived: bool | None = True,
+    ) -> WorkflowRevision | None:
         if not workflow_ref and not workflow_variant_ref and not workflow_revision_ref:
             return None
 
@@ -2547,9 +2600,7 @@ class WorkflowsService:
         ):
             workflow = await self.fetch_workflow(
                 project_id=project_id,
-                #
                 workflow_ref=workflow_ref,
-                #
                 include_archived=include_archived,
             )
 
@@ -2563,9 +2614,7 @@ class WorkflowsService:
 
             workflow_variant = await self.fetch_workflow_variant(
                 project_id=project_id,
-                #
                 workflow_ref=workflow_ref,
-                #
                 include_archived=include_archived,
             )
 
@@ -2579,10 +2628,8 @@ class WorkflowsService:
 
         revision = await self.workflows_dao.fetch_revision(
             project_id=project_id,
-            #
             variant_ref=workflow_variant_ref,
             revision_ref=workflow_revision_ref,
-            #
             include_archived=include_archived,
         )
 
@@ -2622,25 +2669,21 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        #
-        environment_ref: Optional[Reference] = None,
-        environment_variant_ref: Optional[Reference] = None,
-        environment_revision_ref: Optional[Reference] = None,
-        key: Optional[str] = None,
-        #
-        workflow_ref: Optional[Reference] = None,
-        workflow_variant_ref: Optional[Reference] = None,
-        workflow_revision_ref: Optional[Reference] = None,
-        #
+        environment_ref: Reference | None = None,
+        environment_variant_ref: Reference | None = None,
+        environment_revision_ref: Reference | None = None,
+        key: str | None = None,
+        workflow_ref: Reference | None = None,
+        workflow_variant_ref: Reference | None = None,
+        workflow_revision_ref: Reference | None = None,
         resolve: bool = False,
-        #
-        include_archived: Optional[bool] = True,
+        include_archived: bool | None = True,
     ) -> tuple[
-        Optional[WorkflowRevision],
-        Optional[ResolutionInfo],
-        Optional[RetrievalInfo],
+        WorkflowRevision | None,
+        ResolutionInfo | None,
+        RetrievalInfo | None,
     ]:
-        environment_retrieval_info: Optional[RetrievalInfo] = None
+        environment_retrieval_info: RetrievalInfo | None = None
         is_environment_backed = bool(
             environment_ref or environment_variant_ref or environment_revision_ref
         )
@@ -2656,7 +2699,6 @@ class WorkflowsService:
                 environment_retrieval_info,
             ) = await self.environments_service.retrieve_environment_revision(
                 project_id=project_id,
-                #
                 environment_ref=environment_ref,
                 environment_variant_ref=environment_variant_ref,
                 environment_revision_ref=environment_revision_ref,
@@ -2695,22 +2737,18 @@ class WorkflowsService:
         if resolve:
             result = await self.resolve_workflow_revision(
                 project_id=project_id,
-                #
                 workflow_ref=workflow_ref,
                 workflow_variant_ref=workflow_variant_ref,
                 workflow_revision_ref=workflow_revision_ref,
-                #
                 include_archived=include_archived,
             )
             workflow_revision, resolution_info = result if result else (None, None)
         else:
             workflow_revision = await self.fetch_workflow_revision(
                 project_id=project_id,
-                #
                 workflow_ref=workflow_ref,
                 workflow_variant_ref=workflow_variant_ref,
                 workflow_revision_ref=workflow_revision_ref,
-                #
                 include_archived=include_archived,
             )
             resolution_info = None
@@ -2740,9 +2778,8 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_revision_edit: WorkflowRevisionEdit,
-    ) -> Optional[WorkflowRevision]:
+    ) -> WorkflowRevision | None:
         _workflow_revision_edit = RevisionEdit(
             **workflow_revision_edit.model_dump(
                 mode="json",
@@ -2758,7 +2795,6 @@ class WorkflowsService:
         revision = await self.workflows_dao.edit_revision(
             project_id=project_id,
             user_id=user_id,
-            #
             revision_edit=_workflow_revision_edit,
         )
 
@@ -2778,19 +2814,14 @@ class WorkflowsService:
         *,
         project_id: UUID,
         read_scope: AgentReadScope,
-        #
-        workflow_revision_query: Optional[WorkflowRevisionQuery] = None,
-        #
-        workflow_refs: Optional[List[Reference]] = None,
-        workflow_variant_refs: Optional[List[Reference]] = None,
-        workflow_revision_refs: Optional[List[Reference]] = None,
-        #
-        include_archived: Optional[bool] = None,
-        #
-        grouping: Optional[RevisionGrouping] = None,
-        #
-        windowing: Optional[Windowing] = None,
-    ) -> List[WorkflowRevision]:
+        workflow_revision_query: WorkflowRevisionQuery | None = None,
+        workflow_refs: list[Reference] | None = None,
+        workflow_variant_refs: list[Reference] | None = None,
+        workflow_revision_refs: list[Reference] | None = None,
+        include_archived: bool | None = None,
+        grouping: RevisionGrouping | None = None,
+        windowing: Windowing | None = None,
+    ) -> list[WorkflowRevision]:
         _revision_query = (
             RevisionQuery(
                 **workflow_revision_query.model_dump(
@@ -2813,19 +2844,13 @@ class WorkflowsService:
 
         revisions = await self.workflows_dao.query_revisions(
             project_id=project_id,
-            #
             revision_query=_revision_query,
-            #
             artifact_refs=workflow_refs,
             variant_refs=workflow_variant_refs,
             revision_refs=workflow_revision_refs,
-            #
             include_archived=include_archived,
-            #
             grouping=grouping,
-            #
             windowing=windowing,
-            #
             read_scope=read_scope,
         )
 
@@ -2833,14 +2858,12 @@ class WorkflowsService:
 
         # Fetch each distinct workflow once, not once per revision. `revisions` is the
         # plain git Revision DTO here (artifact_id), not yet the WorkflowRevision alias.
-        workflows_by_id: Dict[UUID, Optional[Workflow]] = {}
+        workflows_by_id: dict[UUID, Workflow | None] = {}
         for revision in revisions:
             if revision.artifact_id not in workflows_by_id:
                 workflows_by_id[revision.artifact_id] = await self.fetch_workflow(
                     project_id=project_id,
-                    #
                     workflow_ref=Reference(id=revision.artifact_id),
-                    #
                     include_archived=include_archived,
                 )
 
@@ -2869,15 +2892,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         read_scope: AgentReadScope,
-        #
-        workflow_revision_query: Optional[WorkflowRevisionQuery] = None,
-        #
-        artifact_search: Optional[str] = None,
-        #
-        include_archived: Optional[bool] = None,
-        #
-        windowing: Optional[Windowing] = None,
-    ) -> List[WorkflowRevision]:
+        workflow_revision_query: WorkflowRevisionQuery | None = None,
+        artifact_search: str | None = None,
+        include_archived: bool | None = None,
+        windowing: Windowing | None = None,
+    ) -> list[WorkflowRevision]:
         """Head (latest) revision per variant, revision-flag-filtered in SQL —
         the correct-pagination path for revision-derived listings (skills)."""
         _revision_query = (
@@ -2902,28 +2921,21 @@ class WorkflowsService:
 
         revisions = await self.workflows_dao.query_head_revisions(
             project_id=project_id,
-            #
             revision_query=_revision_query,
-            #
             artifact_search=artifact_search,
-            #
             include_archived=include_archived,
-            #
             windowing=windowing,
-            #
             read_scope=read_scope,
         )
 
         _workflow_revisions = []
 
-        workflows_by_id: Dict[UUID, Optional[Workflow]] = {}
+        workflows_by_id: dict[UUID, Workflow | None] = {}
         for revision in revisions:
             if revision.artifact_id not in workflows_by_id:
                 workflows_by_id[revision.artifact_id] = await self.fetch_workflow(
                     project_id=project_id,
-                    #
                     workflow_ref=Reference(id=revision.artifact_id),
-                    #
                     include_archived=include_archived,
                 )
 
@@ -2945,8 +2957,8 @@ class WorkflowsService:
         *,
         project_id: UUID,
         workflow_variant_id: UUID,
-        path: Optional[list] = None,
-        max_bytes: Optional[int] = None,
+        path: list | None = None,
+        max_bytes: int | None = None,
     ) -> "ConfigReadOutcome":
         """Read one part of the variant's committed configuration.
 
@@ -2989,15 +3001,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_revision_commit: WorkflowRevisionCommit,
-        #
         platform_meta: bool = False,
-        #
         scope_policy=None,
         agent_context: bool = False,
-        #
-        first_agent_owner_user_id: Optional[UUID] = None,
+        first_agent_owner_user_id: UUID | None = None,
     ) -> "CommitOutcome":
         """Commit with the base check, the no-change answer, and the warning list.
 
@@ -3007,8 +3015,8 @@ class WorkflowsService:
         """
         self._reject_static_slug(workflow_revision_commit.slug)
 
-        warnings: List[CommitWarning] = []
-        head: Optional[WorkflowRevision] = None
+        warnings: list[CommitWarning] = []
+        head: WorkflowRevision | None = None
         if workflow_revision_commit.delta is not None:
             resolution = await self._resolve_revision_delta(
                 project_id=project_id,
@@ -3108,7 +3116,7 @@ class WorkflowsService:
         yet at this point: it is whatever the head turns out to be once the lock is taken.
         """
 
-        def unchanged(stored_head: Optional[Revision]) -> bool:
+        def unchanged(stored_head: Revision | None) -> bool:
             if stored_head is None:
                 return False
             return self._canonical_revision_record(
@@ -3125,7 +3133,7 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        head: Optional[WorkflowRevision],
+        head: WorkflowRevision | None,
         candidate: RevisionCommit,
     ) -> bool:
         """Whether committing ``candidate`` would store what the head already holds.
@@ -3139,7 +3147,6 @@ class WorkflowsService:
 
         stored_head = await self.workflows_dao.fetch_revision(
             project_id=project_id,
-            #
             revision_ref=Reference(id=head.id),
         )
         if stored_head is None:
@@ -3156,8 +3163,8 @@ class WorkflowsService:
     @staticmethod
     def _canonical_revision_record(
         *,
-        data: Optional[dict],
-        flags: Optional[dict],
+        data: dict | None,
+        flags: dict | None,
     ) -> dict:
         """The persisted pair that decides equality (contract commit-transaction.md 5.1).
 
@@ -3216,21 +3223,14 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_revision_commit: WorkflowRevisionCommit,
-        #
         initial: bool = False,
-        #
         emit: bool = True,
-        #
-        expected_head_revision_id: Optional[UUID] = None,
-        #
+        expected_head_revision_id: UUID | None = None,
         no_change_check=None,
-        #
         platform_meta: bool = False,
-        #
-        first_agent_owner_user_id: Optional[UUID] = None,
-    ) -> Optional[WorkflowRevision]:
+        first_agent_owner_user_id: UUID | None = None,
+    ) -> WorkflowRevision | None:
         """`first_agent_owner_user_id` is the owner the ownership rule gives the
         request. When it is set and the committed revision is an agent revision, an
         artifact that never had an agent revision before gets a project-visible
@@ -3259,7 +3259,6 @@ class WorkflowsService:
 
             variant = await self.workflows_dao.fetch_variant(
                 project_id=project_id,
-                #
                 variant_ref=Reference(id=_revision_commit.variant_id),
             )
 
@@ -3271,13 +3270,9 @@ class WorkflowsService:
         revision = await self.workflows_dao.commit_revision(
             project_id=project_id,
             user_id=user_id,
-            #
             revision_commit=_revision_commit,
-            #
             initial=initial,
-            #
             expected_head_revision_id=expected_head_revision_id,
-            #
             no_change_check=no_change_check,
             platform_meta=platform_meta,
         )
@@ -3315,7 +3310,7 @@ class WorkflowsService:
         *,
         project_id: UUID,
         revision: WorkflowRevision,
-        owner_user_id: Optional[UUID],
+        owner_user_id: UUID | None,
     ) -> None:
         if owner_user_id is None or revision.id is None:
             return
@@ -3484,7 +3479,7 @@ class WorkflowsService:
         self,
         *,
         workflow_revision_commit: WorkflowRevisionCommit,
-        current: Optional[WorkflowRevision],
+        current: WorkflowRevision | None,
         require_base: bool = True,
     ) -> None:
         """Refuse a commit built on a base that is no longer the head.
@@ -3521,7 +3516,7 @@ class WorkflowsService:
         workflow_revision_commit: WorkflowRevisionCommit,
         scope_policy=None,
         agent_context: bool = False,
-    ) -> tuple[dict, Optional[str], List[CommitWarning]]:
+    ) -> tuple[dict, str | None, list[CommitWarning]]:
         """Run either delta form through the engine, plus the wrapper-owned jobs.
 
         The engine classifies the form, so a delta carrying both arms is refused rather
@@ -3596,20 +3591,16 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        #
         workflow_revisions_log: WorkflowRevisionsLog,
-        #
-        include_archived: Optional[bool] = False,
-    ) -> List[WorkflowRevision]:
+        include_archived: bool | None = False,
+    ) -> list[WorkflowRevision]:
         _revisions_log = RevisionsLog(
             **workflow_revisions_log.model_dump(mode="json"),
         )
 
         revisions = await self.workflows_dao.log_revisions(
             project_id=project_id,
-            #
             revisions_log=_revisions_log,
-            #
             include_archived=include_archived,
         )
 
@@ -3617,14 +3608,12 @@ class WorkflowsService:
 
         # Fetch each distinct workflow once, not once per revision. `revisions` is the
         # plain git Revision DTO here (artifact_id), not yet the WorkflowRevision alias.
-        workflows_by_id: Dict[UUID, Optional[Workflow]] = {}
+        workflows_by_id: dict[UUID, Workflow | None] = {}
         for revision in revisions:
             if revision.artifact_id not in workflows_by_id:
                 workflows_by_id[revision.artifact_id] = await self.fetch_workflow(
                     project_id=project_id,
-                    #
                     workflow_ref=Reference(id=revision.artifact_id),
-                    #
                     include_archived=include_archived,
                 )
 
@@ -3647,13 +3636,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_revision_id: UUID,
-    ) -> Optional[WorkflowRevision]:
+    ) -> WorkflowRevision | None:
         revision = await self.workflows_dao.archive_revision(
             project_id=project_id,
             user_id=user_id,
-            #
             revision_id=workflow_revision_id,
         )
 
@@ -3674,13 +3661,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_revision_id: UUID,
-    ) -> Optional[WorkflowRevision]:
+    ) -> WorkflowRevision | None:
         revision = await self.workflows_dao.unarchive_revision(
             project_id=project_id,
             user_id=user_id,
-            #
             revision_id=workflow_revision_id,
         )
 
@@ -3703,10 +3688,9 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         request: WorkflowServiceRequest,
         envelope: RunEnvelope,
-    ) -> tuple[str, Optional[str]]:
+    ) -> tuple[str, str | None]:
         """Shared invoke prelude for batch + detached: auth + ref-resolution + service URL.
 
         Centralizes the security-sensitive steps (project lookup, secret-token signing,
@@ -3793,7 +3777,7 @@ class WorkflowsService:
         *,
         project_id: UUID,
         request: WorkflowServiceRequest,
-        revision_data: Optional[WorkflowRevisionData],
+        revision_data: WorkflowRevisionData | None,
     ) -> None:
         """Put the agent's name, the session's name, and the first-turn flag on ``request.meta``.
 
@@ -3838,8 +3822,8 @@ class WorkflowsService:
         if key != "agent":
             return
 
-        session_name: Optional[str] = None
-        first_turn: Optional[bool] = None
+        session_name: str | None = None
+        first_turn: bool | None = None
         session_id = request.session_id
         try:
             agent_name = await self._resolve_agent_name(
@@ -3878,7 +3862,7 @@ class WorkflowsService:
         *,
         project_id: UUID,
         request: WorkflowServiceRequest,
-    ) -> Optional[str]:
+    ) -> str | None:
         """The workflow artifact's display name. That is what `rename_agent` renames.
 
         `rename_agent` targets the artifact (`PUT /api/workflows/{workflow_id}` bound to
@@ -3905,15 +3889,11 @@ class WorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         request: WorkflowServiceRequest,
         envelope: RunEnvelope,
-        #
+        timeout_s: float | None = None,
         **kwargs,
-    ) -> Union[
-        WorkflowServiceBatchResponse,
-        WorkflowServiceStreamResponse,
-    ]:
+    ) -> WorkflowServiceBatchResponse | WorkflowServiceStreamResponse:
         if await self._resume_pending_session_continuation(
             project_id=project_id, request=request
         ):
@@ -3951,6 +3931,7 @@ class WorkflowsService:
                     mode="json",
                     exclude_none=True,
                 ),
+                **({"timeout_s": timeout_s} if timeout_s is not None else {}),
             )
         except EgressRefusedError as error:
             return WorkflowServiceBatchResponse(
@@ -3966,17 +3947,76 @@ class WorkflowsService:
             body=_body,
         )
 
+    async def invoke_workflow_live(
+        self,
+        *,
+        project_id: UUID,
+        user_id: UUID,
+        request: WorkflowServiceRequest,
+        envelope: RunEnvelope,
+        timeout_s: float | None = None,
+    ) -> WorkflowServiceBatchResponse:
+        if await self._resume_pending_session_continuation(
+            project_id=project_id, request=request
+        ):
+            return WorkflowServiceBatchResponse(
+                status=WorkflowServiceStatus(
+                    type="https://agenta.ai/docs/errors#continuation-resumed",
+                    code=409,
+                    message=(
+                        "A durable approval continuation already owns this session; "
+                        "it was redelivered instead of starting a competing turn."
+                    ),
+                )
+            )
+        credentials, service_url = await self._prepare_invoke(
+            project_id=project_id,
+            user_id=user_id,
+            request=request,
+            envelope=envelope,
+        )
+
+        if not service_url:
+            return WorkflowServiceBatchResponse(
+                status=WorkflowServiceStatus(
+                    type="https://agenta.ai/docs/errors#v1:api:workflow-service-url-missing",
+                    code=400,
+                    message="Workflow revision has no runnable service URL.",
+                )
+            )
+
+        flags_dict = request.flags if isinstance(request.flags, dict) else {}
+        trim = bool(flags_dict.get("trim"))
+
+        try:
+            return await self._post_service_ndjson_folded(
+                url=f"{service_url}/invoke",
+                credentials=credentials,
+                payload=request.model_dump(
+                    mode="json",
+                    exclude_none=True,
+                ),
+                timeout_s=timeout_s if timeout_s is not None else 300.0,
+                trim=trim,
+            )
+        except EgressRefusedError as error:
+            return WorkflowServiceBatchResponse(
+                status=WorkflowServiceStatus(
+                    type="https://agenta.ai/docs/errors#v1:api:workflow-service-url-refused",
+                    code=400,
+                    message=f"Workflow service URL was refused: {error.relay_detail}",
+                )
+            )
+
     async def invoke_workflow_detached(
         self,
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         request: WorkflowServiceRequest,
         envelope: RunEnvelope,
-        #
-        run_id: Optional[str] = None,
-        control_command_id: Optional[UUID] = None,
+        run_id: str | None = None,
+        control_command_id: UUID | None = None,
         strict_start: bool = False,
     ) -> WorkflowServiceDetachedResponse:
         """Fire-and-forget invoke: stream the service and return on the started handshake.
@@ -4024,19 +4064,15 @@ class WorkflowsService:
         self,
         *,
         project_id: UUID,
-        #
-        workflow_ref: Optional[Reference] = None,
-        workflow_variant_ref: Optional[Reference] = None,
-        workflow_revision_ref: Optional[Reference] = None,
-        #
+        workflow_ref: Reference | None = None,
+        workflow_variant_ref: Reference | None = None,
+        workflow_revision_ref: Reference | None = None,
         workflow_revision: Optional["WorkflowRevision"] = None,
-        #
         max_depth: int = 10,
         max_embeds: int = 100,
         error_policy: str = "exception",
-        #
-        include_archived: Optional[bool] = True,
-    ) -> Optional[tuple["WorkflowRevision", "ResolutionInfo"]]:
+        include_archived: bool | None = True,
+    ) -> tuple["WorkflowRevision", "ResolutionInfo"] | None:
         """
         Fetch and resolve a workflow revision with embedded references.
 
@@ -4091,11 +4127,9 @@ class WorkflowsService:
         # Stored-revision mode: fetch by reference then resolve
         revision = await self.fetch_workflow_revision(
             project_id=project_id,
-            #
             workflow_ref=workflow_ref,
             workflow_variant_ref=workflow_variant_ref,
             workflow_revision_ref=workflow_revision_ref,
-            #
             include_archived=include_archived,
         )
 
@@ -4130,8 +4164,8 @@ class WorkflowsService:
 def _commit_owner(
     *,
     workflow: Workflow,
-    first_agent_owner_user_id: Optional[UUID],
-) -> Optional[UUID]:
+    first_agent_owner_user_id: UUID | None,
+) -> UUID | None:
     """The owner the create's commits pass on. None when the create already wrote the
     agent's access row, so the commits add no statement."""
 
@@ -4141,7 +4175,7 @@ def _commit_owner(
 
 
 def _build_simple_workflow_data(
-    revision_data: Optional[WorkflowRevisionData],
+    revision_data: WorkflowRevisionData | None,
 ) -> SimpleWorkflowData:
     """Build SimpleWorkflowData, inferring url from uri if absent (on read)."""
     if not revision_data:
@@ -4173,7 +4207,7 @@ class SimpleWorkflowsService:
         self,
         *,
         workflows_service: WorkflowsService,
-        lock_engine: Optional[_WorkflowCreateLock] = None,
+        lock_engine: _WorkflowCreateLock | None = None,
     ):
         self.workflows_service = workflows_service
         self.lock_engine = lock_engine
@@ -4230,8 +4264,8 @@ class SimpleWorkflowsService:
         namespace: str,
         request_key: str,
         request_fingerprint: str,
-        existing: Optional[dict],
-        trusted_meta: Optional[dict],
+        existing: dict | None,
+        trusted_meta: dict | None,
     ) -> dict:
         metadata = copy.deepcopy(existing or {})
         incoming = copy.deepcopy(trusted_meta or {})
@@ -4282,7 +4316,7 @@ class SimpleWorkflowsService:
         namespace: str,
         request_key: str,
         component: str,
-    ) -> Optional[Workflow]:
+    ) -> Workflow | None:
         workflow_id = resource_identity(
             project_id,
             namespace,
@@ -4316,7 +4350,7 @@ class SimpleWorkflowsService:
         namespace: str,
         request_key: str,
         component: str,
-    ) -> Optional[SimpleWorkflow]:
+    ) -> SimpleWorkflow | None:
         """Read a finished idempotent create without writing, or None if any part is missing."""
         workflow = await self.fetch_idempotent_root(
             project_id=project_id,
@@ -4365,10 +4399,9 @@ class SimpleWorkflowsService:
         request_fingerprint: str,
         component: str,
         simple_workflow_create: SimpleWorkflowCreate,
-        trusted_meta: Optional[dict] = None,
-        #
-        access: Optional[AccessPolicy] = None,
-        first_agent_owner_user_id: Optional[UUID] = None,
+        trusted_meta: dict | None = None,
+        access: AccessPolicy | None = None,
+        first_agent_owner_user_id: UUID | None = None,
     ) -> SimpleWorkflowCreateResult:
         if not namespace.strip() or not request_key.strip() or not component.strip():
             raise ValueError("namespace, request_key, and component must not be empty")
@@ -4581,7 +4614,7 @@ class SimpleWorkflowsService:
     def _matches_requested_simple_workflow_flags(
         *,
         simple_workflow: SimpleWorkflow,
-        requested_flags: Optional[SimpleWorkflowQueryFlags],
+        requested_flags: SimpleWorkflowQueryFlags | None,
     ) -> bool:
         if not requested_flags:
             return True
@@ -4602,16 +4635,12 @@ class SimpleWorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         simple_workflow_create: SimpleWorkflowCreate,
-        #
         platform_meta: bool = False,
-        #
-        workflow_id: Optional[UUID] = None,
-        #
-        access: Optional[AccessPolicy] = None,
-        first_agent_owner_user_id: Optional[UUID] = None,
-    ) -> Optional[SimpleWorkflow]:
+        workflow_id: UUID | None = None,
+        access: AccessPolicy | None = None,
+        first_agent_owner_user_id: UUID | None = None,
+    ) -> SimpleWorkflow | None:
         # Before the artifact exists: refusing only at the final commit would leave the
         # artifact, variant, and blank revision behind.
         _reject_unreadable_agent_instructions(simple_workflow_create.data)
@@ -4627,21 +4656,17 @@ class SimpleWorkflowsService:
 
         workflow_create = WorkflowCreate(
             slug=simple_workflow_create.slug,
-            #
             name=simple_workflow_create.name,
             description=simple_workflow_create.description,
-            #
             flags=workflow_flags,
             meta=simple_workflow_create.meta,
             tags=simple_workflow_create.tags,
         )
 
-        workflow: Optional[Workflow] = await self.workflows_service.create_workflow(
+        workflow: Workflow | None = await self.workflows_service.create_workflow(
             project_id=project_id,
             user_id=user_id,
-            #
             workflow_create=workflow_create,
-            #
             workflow_id=workflow_id,
             platform_meta=platform_meta,
             access=access,
@@ -4658,23 +4683,19 @@ class SimpleWorkflowsService:
 
         workflow_variant_create = WorkflowVariantCreate(
             slug=workflow_variant_slug,
-            #
             name=workflow_create.name,
             description=workflow_create.description,
-            #
             flags=workflow_flags,
             tags=workflow_create.tags,
             meta=workflow_create.meta,
-            #
             workflow_id=workflow.id,
         )
 
-        workflow_variant: Optional[
-            WorkflowVariant
-        ] = await self.workflows_service.create_workflow_variant(
+        workflow_variant: (
+            WorkflowVariant | None
+        ) = await self.workflows_service.create_workflow_variant(
             project_id=project_id,
             user_id=user_id,
-            #
             workflow_variant_create=workflow_variant_create,
         )
 
@@ -4685,25 +4706,20 @@ class SimpleWorkflowsService:
 
         workflow_revision_commit = WorkflowRevisionCommit(
             slug=workflow_revision_slug,
-            #
             name=workflow_create.name,
             description=workflow_create.description,
-            #
             flags=workflow_flags,
             tags=workflow_create.tags,
             meta=workflow_create.meta,
-            #
             data=None,
-            #
             message="Initial commit",
-            #
             workflow_id=workflow.id,
             workflow_variant_id=workflow_variant.id,
         )
 
-        workflow_revision: Optional[
-            WorkflowRevision
-        ] = await self.workflows_service.commit_workflow_revision(
+        workflow_revision: (
+            WorkflowRevision | None
+        ) = await self.workflows_service.commit_workflow_revision(
             project_id=project_id,
             user_id=user_id,
             workflow_revision_commit=workflow_revision_commit,
@@ -4718,16 +4734,12 @@ class SimpleWorkflowsService:
 
         workflow_revision_commit = WorkflowRevisionCommit(
             slug=workflow_revision_slug,
-            #
             name=workflow_create.name,
             description=workflow_create.description,
-            #
             flags=workflow_flags,
             tags=workflow_create.tags,
             meta=workflow_create.meta,
-            #
             data=simple_workflow_create.data,
-            #
             workflow_id=workflow.id,
             workflow_variant_id=workflow_variant.id,
         )
@@ -4746,28 +4758,22 @@ class SimpleWorkflowsService:
         simple_workflow = SimpleWorkflow(
             id=workflow.id,
             slug=workflow.slug,
-            #
             name=workflow.name,
             description=workflow.description,
-            #
             created_at=workflow.created_at,
             updated_at=workflow.updated_at,
             deleted_at=workflow.deleted_at,
             created_by_id=workflow.created_by_id,
             updated_by_id=workflow.updated_by_id,
             deleted_by_id=workflow.deleted_by_id,
-            #
             flags=SimpleWorkflowFlags(
                 **WorkflowsService._dump_flags(workflow_revision.flags)
             ),
             meta=workflow.meta,
             tags=workflow.tags,
-            #
             variant_id=workflow_variant.id,
             revision_id=workflow_revision.id,
-            #
             data=_build_simple_workflow_data(workflow_revision.data),
-            #
             access=workflow.access,
         )
 
@@ -4777,36 +4783,32 @@ class SimpleWorkflowsService:
         self,
         *,
         project_id: UUID,
-        #
         workflow_id: UUID,
-    ) -> Optional[SimpleWorkflow]:
+    ) -> SimpleWorkflow | None:
         workflow_ref = Reference(id=workflow_id)
 
-        workflow: Optional[Workflow] = await self.workflows_service.fetch_workflow(
+        workflow: Workflow | None = await self.workflows_service.fetch_workflow(
             project_id=project_id,
-            #
             workflow_ref=workflow_ref,
         )
 
         if workflow is None:
             return None
 
-        workflow_variant: Optional[
-            WorkflowVariant
-        ] = await self.workflows_service.fetch_workflow_variant(
+        workflow_variant: (
+            WorkflowVariant | None
+        ) = await self.workflows_service.fetch_workflow_variant(
             project_id=project_id,
-            #
             workflow_ref=workflow_ref,
         )
 
         if workflow_variant is None:
             return None
 
-        workflow_revision: Optional[
-            WorkflowRevision
-        ] = await self.workflows_service.fetch_workflow_revision(
+        workflow_revision: (
+            WorkflowRevision | None
+        ) = await self.workflows_service.fetch_workflow_revision(
             project_id=project_id,
-            #
             workflow_variant_ref=Reference(id=workflow_variant.id),
         )
 
@@ -4816,26 +4818,21 @@ class SimpleWorkflowsService:
         simple_workflow = SimpleWorkflow(
             id=workflow.id,
             slug=workflow.slug,
-            #
             name=workflow.name,
             description=workflow.description,
-            #
             created_at=workflow.created_at,
             updated_at=workflow.updated_at,
             deleted_at=workflow.deleted_at,
             created_by_id=workflow.created_by_id,
             updated_by_id=workflow.updated_by_id,
             deleted_by_id=workflow.deleted_by_id,
-            #
             flags=SimpleWorkflowFlags(
                 **WorkflowsService._dump_flags(workflow_revision.flags)
             ),
             meta=workflow.meta,
             tags=workflow.tags,
-            #
             variant_id=workflow_variant.id,
             revision_id=workflow_revision.id,
-            #
             data=_build_simple_workflow_data(workflow_revision.data),
         )
 
@@ -4846,20 +4843,17 @@ class SimpleWorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         simple_workflow_edit: SimpleWorkflowEdit,
-        #
-        first_agent_owner_user_id: Optional[UUID] = None,
-    ) -> Optional[SimpleWorkflow]:
+        first_agent_owner_user_id: UUID | None = None,
+    ) -> SimpleWorkflow | None:
         # Before any write: a refusal at the final commit would leave earlier writes behind.
         _reject_unreadable_agent_instructions(simple_workflow_edit.data)
         _reject_unrunnable_agent_connection(simple_workflow_edit.data)
 
         workflow_ref = Reference(id=simple_workflow_edit.id)
 
-        workflow: Optional[Workflow] = await self.workflows_service.fetch_workflow(
+        workflow: Workflow | None = await self.workflows_service.fetch_workflow(
             project_id=project_id,
-            #
             workflow_ref=workflow_ref,
         )
 
@@ -4868,10 +4862,8 @@ class SimpleWorkflowsService:
 
         workflow_edit = WorkflowEdit(
             id=simple_workflow_edit.id,
-            #
             name=simple_workflow_edit.name,
             description=simple_workflow_edit.description,
-            #
             flags=(
                 WorkflowFlags(
                     **WorkflowsService._dump_flags(simple_workflow_edit.flags),
@@ -4894,18 +4886,16 @@ class SimpleWorkflowsService:
         workflow = await self.workflows_service.edit_workflow(
             project_id=project_id,
             user_id=user_id,
-            #
             workflow_edit=workflow_edit,
         )
 
         if workflow is None:
             return None
 
-        workflow_variant: Optional[
-            WorkflowVariant
-        ] = await self.workflows_service.fetch_workflow_variant(
+        workflow_variant: (
+            WorkflowVariant | None
+        ) = await self.workflows_service.fetch_workflow_variant(
             project_id=project_id,
-            #
             workflow_ref=workflow_ref,
         )
 
@@ -4925,7 +4915,6 @@ class SimpleWorkflowsService:
                 latest_workflow_revision = (
                     await self.workflows_service.fetch_workflow_revision(
                         project_id=project_id,
-                        #
                         workflow_variant_ref=Reference(id=workflow_variant.id),
                     )
                 )
@@ -4937,23 +4926,19 @@ class SimpleWorkflowsService:
 
             workflow_revision_commit = WorkflowRevisionCommit(
                 slug=workflow_revision_slug,
-                #
                 name=workflow_edit.name,
                 description=workflow_edit.description,
-                #
                 flags=workflow_edit.flags,
                 tags=workflow_edit.tags,
                 meta=workflow_edit.meta,
-                #
                 data=workflow_revision_data,
-                #
                 workflow_id=workflow.id,
                 workflow_variant_id=workflow_variant.id,
             )
 
-            workflow_revision: Optional[
-                WorkflowRevision
-            ] = await self.workflows_service.commit_workflow_revision(
+            workflow_revision: (
+                WorkflowRevision | None
+            ) = await self.workflows_service.commit_workflow_revision(
                 project_id=project_id,
                 user_id=user_id,
                 workflow_revision_commit=workflow_revision_commit,
@@ -4962,7 +4947,6 @@ class SimpleWorkflowsService:
         else:
             workflow_revision = await self.workflows_service.fetch_workflow_revision(
                 project_id=project_id,
-                #
                 workflow_variant_ref=Reference(id=workflow_variant.id),
             )
 
@@ -4972,26 +4956,21 @@ class SimpleWorkflowsService:
         simple_workflow = SimpleWorkflow(
             id=workflow.id,
             slug=workflow.slug,
-            #
             name=workflow.name,
             description=workflow.description,
-            #
             created_at=workflow.created_at,
             updated_at=workflow.updated_at,
             deleted_at=workflow.deleted_at,
             created_by_id=workflow.created_by_id,
             updated_by_id=workflow.updated_by_id,
             deleted_by_id=workflow.deleted_by_id,
-            #
             flags=SimpleWorkflowFlags(
                 **WorkflowsService._dump_flags(workflow_revision.flags)
             ),
             meta=workflow.meta,
             tags=workflow.tags,
-            #
             variant_id=workflow_variant.id,
             revision_id=workflow_revision.id,
-            #
             data=SimpleWorkflowData(
                 **(
                     workflow_revision.data.model_dump(
@@ -5012,13 +4991,11 @@ class SimpleWorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_id: UUID,
-    ) -> Optional[SimpleWorkflow]:
+    ) -> SimpleWorkflow | None:
         workflow = await self.workflows_service.archive_workflow(
             project_id=project_id,
             user_id=user_id,
-            #
             workflow_id=workflow_id,
         )
 
@@ -5035,13 +5012,11 @@ class SimpleWorkflowsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         workflow_id: UUID,
-    ) -> Optional[SimpleWorkflow]:
+    ) -> SimpleWorkflow | None:
         workflow = await self.workflows_service.unarchive_workflow(
             project_id=project_id,
             user_id=user_id,
-            #
             workflow_id=workflow_id,
         )
 
@@ -5058,15 +5033,11 @@ class SimpleWorkflowsService:
         *,
         project_id: UUID,
         read_scope: AgentReadScope,
-        #
-        simple_workflow_query: Optional[SimpleWorkflowQuery] = None,
-        #
-        workflow_refs: Optional[List[Reference]] = None,
-        #
-        include_archived: Optional[bool] = None,
-        #
-        windowing: Optional[Windowing] = None,
-    ) -> List[SimpleWorkflow]:
+        simple_workflow_query: SimpleWorkflowQuery | None = None,
+        workflow_refs: list[Reference] | None = None,
+        include_archived: bool | None = None,
+        windowing: Windowing | None = None,
+    ) -> list[SimpleWorkflow]:
         query_data = (
             simple_workflow_query.model_dump(
                 mode="json",
@@ -5083,13 +5054,9 @@ class SimpleWorkflowsService:
         workflows = await self.workflows_service.query_workflows(
             project_id=project_id,
             read_scope=read_scope,
-            #
             workflow_query=workflow_query,
-            #
             workflow_refs=workflow_refs,
-            #
             include_archived=include_archived,
-            #
             windowing=windowing,
         )
 

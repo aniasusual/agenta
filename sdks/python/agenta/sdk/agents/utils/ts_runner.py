@@ -9,8 +9,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack
-from typing import Any, AsyncIterator, Dict, Optional, Sequence
+from typing import Any
 
 from agenta.sdk.utils.logging import get_module_logger
 
@@ -23,12 +24,11 @@ from agenta.sdk.utils.logging import get_module_logger
 # one-shot (dev-only) result transports there is a single request, so idle and total coincide.
 #
 # A tool call sends no record while it runs, so this must stay wider than the longest silent
-# tool call the runner allows: its tool-call limit (AGENTA_RUNNER_TOOL_CALL_TIMEOUT_MS, 300 s on
-# Agenta Cloud) plus the grace before its watchdog ends the turn (TOOL_CALL_GRACE_MS, 120 s in
-# run-limits.ts). Below that, a slow command is cut here as "agent run failed" before the runner
-# can stop it and hand the agent its timeout result. A runner configured with a longer tool-call
-# limit needs this raised to match.
-DEFAULT_RUNNER_TIMEOUT_SECONDS = 480.0
+# tool call the runner allows: workflow-reference subagent calls (WORKFLOW_TOOL_CALL_TIMEOUT_MS,
+# 1200 s) plus the grace before its watchdog ends the turn (TOOL_CALL_GRACE_MS, 120 s in
+# run-limits.ts). Below that, a slow subagent or command is cut here as "agent run failed"
+# before the runner can stop it and hand the agent its timeout result.
+DEFAULT_RUNNER_TIMEOUT_SECONDS = 1380.0
 
 RUNNER_TIMEOUT_SECONDS = float(
     os.getenv("AGENTA_RUNNER_TIMEOUT_SECONDS", str(DEFAULT_RUNNER_TIMEOUT_SECONDS))
@@ -37,7 +37,7 @@ RUNNER_TIMEOUT_SECONDS = float(
 log = get_module_logger(__name__)
 
 
-def _runner_auth_headers() -> Dict[str, str]:
+def _runner_auth_headers() -> dict[str, str]:
     """The ``Authorization`` header for the runner's shared-token gate.
 
     ``AGENTA_RUNNER_TOKEN`` is REQUIRED and must hold the SAME value on both sides: the runner
@@ -79,10 +79,10 @@ def _transport_error(user_message: str, *, detail: str) -> RuntimeError:
 
 async def deliver_http_result(
     base_url: str,
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     *,
     timeout: float = RUNNER_TIMEOUT_SECONDS,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """POST ``/run`` to a running runner and return the parsed JSON body. DEV-ONLY (unused)."""
     import httpx  # local import: only the HTTP transport needs it
 
@@ -108,7 +108,7 @@ async def deliver_http_result(
     return response.json()
 
 
-def _runner_result_body(response: Any) -> Optional[Dict[str, Any]]:
+def _runner_result_body(response: Any) -> dict[str, Any] | None:
     """The runner result JSON when ``response`` carries one, else ``None``.
 
     A successful 2xx is always a result. A run-failure 500 carries the same result shape
@@ -129,12 +129,12 @@ def _runner_result_body(response: Any) -> Optional[Dict[str, Any]]:
 
 async def deliver_subprocess_result(
     command: Sequence[str],
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     *,
-    cwd: Optional[str] = None,
-    env: Optional[Dict[str, str]] = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
     timeout: float = RUNNER_TIMEOUT_SECONDS,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Spawn the runner CLI, feed the request on stdin, parse JSON on stdout. DEV-ONLY (unused)."""
     proc = await asyncio.create_subprocess_exec(
         *command,
@@ -149,7 +149,7 @@ async def deliver_subprocess_result(
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(input=body), timeout=timeout
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         proc.kill()
         await proc.wait()
         raise RuntimeError(
@@ -184,12 +184,12 @@ async def deliver_subprocess_result(
 
 async def deliver_http_stream(
     base_url: str,
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     *,
     timeout: float = RUNNER_TIMEOUT_SECONDS,
-    runner_address: Optional[str] = None,
-    runner_replica_id: Optional[str] = None,
-) -> AsyncIterator[Dict[str, Any]]:
+    runner_address: str | None = None,
+    runner_replica_id: str | None = None,
+) -> AsyncIterator[dict[str, Any]]:
     """POST ``/run`` asking for NDJSON and yield each parsed record as it arrives.
 
     ``base_url`` is the Service URL. ``runner_address``, when set, is the pod that ran the
@@ -253,7 +253,7 @@ def _run_url(base_url: str) -> str:
 async def _runner_address_is_replica(
     client: Any,
     runner_address: str,
-    runner_replica_id: Optional[str],
+    runner_replica_id: str | None,
 ) -> bool:
     """True when the pod at ``runner_address`` answers ``GET /health`` with ``runner_replica_id``.
 
@@ -300,10 +300,10 @@ async def _open_run_stream(
     client: Any,
     *,
     base_url: str,
-    runner_address: Optional[str],
-    runner_replica_id: Optional[str],
-    payload: Dict[str, Any],
-    headers: Dict[str, str],
+    runner_address: str | None,
+    runner_replica_id: str | None,
+    payload: dict[str, Any],
+    headers: dict[str, str],
     timeout: float,
 ) -> Any:
     """Open the streaming ``POST /run`` and return its response, held open by ``stack``.
@@ -374,12 +374,12 @@ async def _drain_stderr(stream: asyncio.StreamReader) -> bytes:
 
 async def deliver_subprocess_stream(
     command: Sequence[str],
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     *,
-    cwd: Optional[str] = None,
-    env: Optional[Dict[str, str]] = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
     timeout: float = RUNNER_TIMEOUT_SECONDS,
-) -> AsyncIterator[Dict[str, Any]]:
+) -> AsyncIterator[dict[str, Any]]:
     """Spawn the runner CLI in ``--stream`` mode and yield each NDJSON record from stdout.
 
     The ``finally`` kills the child if the consumer stops early (break/cancel), so a dropped
@@ -409,7 +409,7 @@ async def deliver_subprocess_stream(
             # long-but-progressing run is never killed here (the runner owns the total deadline).
             try:
                 raw = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise RuntimeError(
                     f"Agent runner stream stalled: no record for {timeout}s: {' '.join(command)}"
                 )

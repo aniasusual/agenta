@@ -1,15 +1,21 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-
-from oss.src.core.mounts.dtos import Mount, MountCreate, MountQuery
-from oss.src.core.mounts.service import MountsService, mint_agent_id, mint_agent_slug
+from oss.src.core.mounts.dtos import Mount, MountCreate, MountFileSeed, MountQuery
+from oss.src.core.mounts.service import (
+    MountsService,
+    mint_agent_id,
+    mint_agent_slug,
+    mint_project_mount_slug,
+)
 from oss.src.core.mounts.types import (
     MountArtifactIdInvalid,
     MountArtifactNotFound,
     MountSlugReserved,
 )
+from oss.src.utils.env import _parse_agent_mount_scope_env, env
 
 
 class InMemoryMountsDAO:
@@ -49,7 +55,7 @@ class InMemoryMountsDAO:
             if mount.project_id == project_id and mount.id == mount_id:
                 archived = mount.model_copy(
                     update={
-                        "deleted_at": datetime.now(timezone.utc),
+                        "deleted_at": datetime.now(UTC),
                         "deleted_by_id": user_id,
                     }
                 )
@@ -228,8 +234,9 @@ class FakeStaticCatalog:
 
 
 class FakeWorkflowsService:
-    def __init__(self, *, known_ids=(), static_ids=()):
+    def __init__(self, *, known_ids=(), static_ids=(), meta_by_id=None):
         self.known_ids = {UUID(str(k)) for k in known_ids}
+        self.meta_by_id = {UUID(str(k)): v for k, v in (meta_by_id or {}).items()}
         self.static_catalog = (
             FakeStaticCatalog({UUID(str(s)) for s in static_ids})
             if static_ids
@@ -239,7 +246,12 @@ class FakeWorkflowsService:
 
     async def fetch_workflow(self, *, project_id, workflow_ref, include_archived=True):
         self.fetch_calls += 1
-        return object() if workflow_ref.id in self.known_ids else None
+        if workflow_ref.id not in self.known_ids:
+            return None
+        return SimpleNamespace(
+            id=workflow_ref.id,
+            meta=self.meta_by_id.get(workflow_ref.id),
+        )
 
 
 @pytest.mark.asyncio
@@ -344,3 +356,236 @@ async def test_query_mounts_filters_by_agent_id(mount_context):
     assert len(results) == 1
     assert results[0].id == mount_a.id
     assert results[0].agent_id == mint_agent_id(artifact_id=artifact_a)
+
+
+# --- Shared project workspace mounts (Phase 1) ------------------------------ #
+
+
+def test_project_mount_slug_is_canonical_and_reserved():
+    assert mint_project_mount_slug(name="My Files") == "__ag__project__my-files"
+    assert mint_project_mount_slug(name="default") == "__ag__project__default"
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_forged_project_mount_slug(mount_context):
+    service, _, project_id, user_id = mount_context
+    with pytest.raises(MountSlugReserved):
+        await service.create_mount(
+            project_id=project_id,
+            user_id=user_id,
+            mount_create=MountCreate(slug="__ag__project__default", name="forged"),
+        )
+
+
+def test_parse_agent_mount_scope_env_validates_values(monkeypatch):
+    monkeypatch.delenv("AGENTA_MOUNTS_AGENT_MOUNT_SCOPE", raising=False)
+    assert _parse_agent_mount_scope_env("AGENTA_MOUNTS_AGENT_MOUNT_SCOPE") == "agent"
+
+    monkeypatch.setenv("AGENTA_MOUNTS_AGENT_MOUNT_SCOPE", "  PROJECT ")
+    assert _parse_agent_mount_scope_env("AGENTA_MOUNTS_AGENT_MOUNT_SCOPE") == "project"
+
+    monkeypatch.setenv("AGENTA_MOUNTS_AGENT_MOUNT_SCOPE", "invalid")
+    with pytest.raises(ValueError, match="AGENTA_MOUNTS_AGENT_MOUNT_SCOPE"):
+        _parse_agent_mount_scope_env("AGENTA_MOUNTS_AGENT_MOUNT_SCOPE")
+
+
+@pytest.mark.asyncio
+async def test_workflows_with_project_meta_share_single_mount():
+    dao = InMemoryMountsDAO()
+    project_id = uuid4()
+    user_id = uuid4()
+    wf_ops = str(uuid4())
+    wf_growth = str(uuid4())
+    workflows = FakeWorkflowsService(
+        known_ids=[wf_ops, wf_growth],
+        meta_by_id={
+            wf_ops: {"mount_scope": "project"},
+            wf_growth: {"crbn": {"department": "growth"}},
+        },
+    )
+    service = MountsService(mounts_dao=dao, workflows_service=workflows)
+
+    mount_ops = await service.get_or_create_agent_mount(
+        project_id=project_id, user_id=user_id, artifact_id=wf_ops
+    )
+    mount_growth = await service.get_or_create_agent_mount(
+        project_id=project_id, user_id=user_id, artifact_id=wf_growth
+    )
+    queried_ops = await service.fetch_agent_mount(
+        project_id=project_id, artifact_id=wf_ops
+    )
+    queried_growth = await service.fetch_agent_mount(
+        project_id=project_id, artifact_id=wf_growth
+    )
+
+    assert mount_ops.id == mount_growth.id
+    assert mount_ops.slug == "__ag__project__default"
+    assert mount_ops.agent_id is None
+    assert mount_ops.session_id is None
+    assert queried_ops is not None and queried_ops.id == mount_ops.id
+    assert queried_growth is not None and queried_growth.id == mount_ops.id
+    assert len(dao.mounts) == 1
+
+
+@pytest.mark.asyncio
+async def test_plain_workflow_joins_existing_project_mount():
+    dao = InMemoryMountsDAO()
+    project_id = uuid4()
+    user_id = uuid4()
+    wf_shared = str(uuid4())
+    wf_plain = str(uuid4())
+    workflows = FakeWorkflowsService(
+        known_ids=[wf_shared, wf_plain],
+        meta_by_id={wf_shared: {"mount_scope": "project"}},
+    )
+    service = MountsService(mounts_dao=dao, workflows_service=workflows)
+
+    shared_mount = await service.get_or_create_agent_mount(
+        project_id=project_id, user_id=user_id, artifact_id=wf_shared
+    )
+    queried_before_sign = await service.fetch_agent_mount(
+        project_id=project_id, artifact_id=wf_plain
+    )
+    signed_plain = await service.get_or_create_agent_mount(
+        project_id=project_id, user_id=user_id, artifact_id=wf_plain
+    )
+
+    assert queried_before_sign is not None
+    assert queried_before_sign.id == shared_mount.id
+    assert signed_plain.id == shared_mount.id
+    assert len(dao.mounts) == 1
+
+
+@pytest.mark.asyncio
+async def test_shared_project_mounts_stay_isolated_across_projects():
+    dao = InMemoryMountsDAO()
+    project_a = uuid4()
+    project_b = uuid4()
+    user_id = uuid4()
+    wf_a = str(uuid4())
+    wf_b = str(uuid4())
+    workflows = FakeWorkflowsService(
+        known_ids=[wf_a, wf_b],
+        meta_by_id={
+            wf_a: {"mount_scope": "project"},
+            wf_b: {"mount_scope": "project"},
+        },
+    )
+    service = MountsService(mounts_dao=dao, workflows_service=workflows)
+
+    mount_a = await service.get_or_create_agent_mount(
+        project_id=project_a, user_id=user_id, artifact_id=wf_a
+    )
+    mount_b = await service.get_or_create_agent_mount(
+        project_id=project_b, user_id=user_id, artifact_id=wf_b
+    )
+
+    assert mount_a.id != mount_b.id
+    assert mount_a.storage_prefix != mount_b.storage_prefix
+
+
+@pytest.mark.asyncio
+async def test_fetch_agent_mount_unknown_artifact_returns_none_when_project_mount_exists():
+    dao = InMemoryMountsDAO()
+    project_id = uuid4()
+    user_id = uuid4()
+    wf_shared = str(uuid4())
+    workflows = FakeWorkflowsService(
+        known_ids=[wf_shared],
+        meta_by_id={wf_shared: {"mount_scope": "project"}},
+    )
+    service = MountsService(mounts_dao=dao, workflows_service=workflows)
+
+    await service.get_or_create_agent_mount(
+        project_id=project_id, user_id=user_id, artifact_id=wf_shared
+    )
+    unknown = await service.fetch_agent_mount(
+        project_id=project_id, artifact_id=str(uuid4())
+    )
+
+    assert unknown is None
+
+
+@pytest.mark.asyncio
+async def test_env_agent_mount_scope_project_shares_without_workflow_meta(monkeypatch):
+    monkeypatch.setattr(env.mounts, "agent_mount_scope", "project")
+    dao = InMemoryMountsDAO()
+    project_id = uuid4()
+    user_id = uuid4()
+    wf_a = str(uuid4())
+    wf_b = str(uuid4())
+    workflows = FakeWorkflowsService(known_ids=[wf_a, wf_b])
+    service = MountsService(mounts_dao=dao, workflows_service=workflows)
+
+    mount_a = await service.get_or_create_agent_mount(
+        project_id=project_id, user_id=user_id, artifact_id=wf_a
+    )
+    mount_b = await service.get_or_create_agent_mount(
+        project_id=project_id, user_id=user_id, artifact_id=wf_b
+    )
+
+    assert mount_a.id == mount_b.id
+    assert mount_a.slug == "__ag__project__default"
+    assert len(dao.mounts) == 1
+
+
+@pytest.mark.asyncio
+async def test_materialize_entries_locks_by_shared_project_mount_slug():
+    dao = InMemoryMountsDAO()
+    project_id = uuid4()
+    user_id = uuid4()
+    wf_a = uuid4()
+    wf_b = uuid4()
+    workflows = FakeWorkflowsService(
+        known_ids=[wf_a, wf_b],
+        meta_by_id={
+            wf_a: {"mount_scope": "project"},
+            wf_b: {"mount_scope": "project"},
+        },
+    )
+
+    class _RecordingLock:
+        def __init__(self):
+            self.keys: list[str] = []
+
+        async def set(self, key, token, nx=True, ex=30):
+            self.keys.append(key)
+            return True
+
+        async def eval(self, *args):
+            return 1
+
+    class _FakeStore:
+        async def list_objects_v2(self, *, bucket, prefix):
+            return []
+
+        async def put_object_if_absent(self, *, bucket, key, body):
+            return True
+
+    lock = _RecordingLock()
+    service = MountsService(
+        mounts_dao=dao,
+        mounts_store=_FakeStore(),
+        bucket="agenta-mounts",
+        workflows_service=workflows,
+        lock_engine=lock,
+    )
+
+    res_a = await service.materialize_entries_if_absent(
+        project_id=project_id,
+        user_id=user_id,
+        workflow_id=wf_a,
+        directories=[],
+        files=[MountFileSeed(path="COMPANY.md", content=b"hello")],
+    )
+    res_b = await service.materialize_entries_if_absent(
+        project_id=project_id,
+        user_id=user_id,
+        workflow_id=wf_b,
+        directories=[],
+        files=[MountFileSeed(path="COMPANY.md", content=b"hello")],
+    )
+
+    expected_key = f"agenta:mount:materialize:{project_id}:__ag__project__default"
+    assert lock.keys == [expected_key, expected_key]
+    assert res_a.mount_id == res_b.mount_id

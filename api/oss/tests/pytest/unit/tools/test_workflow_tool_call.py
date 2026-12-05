@@ -15,12 +15,10 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
-from oss.tests.pytest.utils.principals import make_envelope
 from fastapi import HTTPException
-
 from oss.src.apis.fastapi.tools.router import ToolsRouter
 from oss.src.core.tools.dtos import ToolCall, ToolCallData, ToolCallFunction
+from oss.tests.pytest.utils.principals import make_envelope
 from oss.tests.pytest.utils.sharing import NoopRunAdmission
 
 
@@ -36,13 +34,16 @@ class FakeWorkflowsService:
         self._raises = raises
         self.calls: list[dict] = []
 
-    async def invoke_workflow(self, *, project_id, user_id, request, envelope):
+    async def invoke_workflow(
+        self, *, project_id, user_id, request, envelope, timeout_s=None
+    ):
         self.calls.append(
             {
                 "project_id": project_id,
                 "user_id": user_id,
                 "request": request,
                 "envelope": envelope,
+                "timeout_s": timeout_s,
             }
         )
         if self._raises is not None:
@@ -341,3 +342,225 @@ async def test_child_run_into_private_agent_is_access_denied():
     assert error["code"] == "access_denied"
     assert error["retryable"] is False
     assert error["details"]["reason"] == "resource_denied"
+
+
+async def test_workflow_tool_passes_extended_runner_workflow_timeout():
+    from oss.src.utils.env import env
+
+    workflows = FakeWorkflowsService(outputs={"ok": True})
+    await _router(workflows)._call_workflow_tool(
+        request=_request(),
+        body=_call("workflow.variant.summarize", {}),
+    )
+    assert workflows.calls[0]["timeout_s"] == float(
+        env.runner.workflow_tools_timeout_seconds
+    )
+    assert workflows.calls[0]["timeout_s"] >= 1200.0
+
+
+async def test_ndjson_stream_emits_heartbeats_and_terminal_result():
+    import asyncio
+
+    from starlette.responses import StreamingResponse
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowWorkflowsService:
+        def __init__(self):
+            self.calls = []
+
+        async def invoke_workflow_live(
+            self, *, project_id, user_id, request, envelope, timeout_s=None
+        ):
+            self.calls.append(request)
+            entered.set()
+            await release.wait()
+            return SimpleNamespace(
+                data=SimpleNamespace(outputs={"film": "ready.mp4"}),
+                status=SimpleNamespace(code=200, message=None),
+            )
+
+    workflows = SlowWorkflowsService()
+    router = ToolsRouter(
+        run_admission=NoopRunAdmission(),
+        tools_service=SimpleNamespace(),
+        workflows_service=workflows,
+        workflow_heartbeat_interval_s=0.01,
+    )
+    req = _request()
+    req.headers = {"accept": "application/x-ndjson, application/json"}
+
+    res = await router._call_workflow_tool(
+        request=req,
+        body=_call("workflow.variant.creative", {"brief": "launch"}),
+    )
+    assert isinstance(res, StreamingResponse)
+    assert res.media_type == "application/x-ndjson"
+    assert res.headers.get("x-accel-buffering") == "no"
+
+    frames = []
+    aiter = res.body_iterator.__aiter__()
+    first_chunk = await aiter.__anext__()
+    first_text = first_chunk.decode() if isinstance(first_chunk, bytes) else first_chunk
+    for line in first_text.splitlines():
+        if line.strip():
+            frames.append(json.loads(line))
+
+    await entered.wait()
+    second_chunk = await aiter.__anext__()
+    second_text = (
+        second_chunk.decode() if isinstance(second_chunk, bytes) else second_chunk
+    )
+    for line in second_text.splitlines():
+        if line.strip():
+            frames.append(json.loads(line))
+
+    assert sum(1 for f in frames if f.get("kind") == "heartbeat") >= 2
+    release.set()
+
+    async for chunk in aiter:
+        text = chunk.decode() if isinstance(chunk, bytes) else chunk
+        for line in text.splitlines():
+            if line.strip():
+                frames.append(json.loads(line))
+
+    terminal = [f for f in frames if f.get("kind") == "result"]
+    assert len(terminal) == 1
+    assert terminal[0]["call"]["status"]["code"] == "STATUS_CODE_OK"
+    assert json.loads(terminal[0]["call"]["data"]["content"]) == {"film": "ready.mp4"}
+
+
+async def test_ndjson_stream_client_disconnect_cancels_child_workflow():
+    import asyncio
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class BlockingWorkflowsService:
+        async def invoke_workflow_live(
+            self, *, project_id, user_id, request, envelope, timeout_s=None
+        ):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    router = ToolsRouter(
+        run_admission=NoopRunAdmission(),
+        tools_service=SimpleNamespace(),
+        workflows_service=BlockingWorkflowsService(),
+        workflow_heartbeat_interval_s=0.05,
+    )
+    req = _request()
+    req.headers = {"accept": "application/x-ndjson"}
+
+    res = await router._call_workflow_tool(
+        request=req,
+        body=_call("workflow.variant.creative", {}),
+    )
+    aiter = res.body_iterator.__aiter__()
+    await aiter.__anext__()  # initial heartbeat starts the child task
+    await started.wait()
+    await aiter.aclose()
+    await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+    assert cancelled.is_set()
+
+
+async def test_ndjson_stream_single_flight_deduplicates_same_tool_call_id():
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    invoke_count = 0
+
+    class CountingWorkflowsService:
+        async def invoke_workflow_live(
+            self, *, project_id, user_id, request, envelope, timeout_s=None
+        ):
+            nonlocal invoke_count
+            invoke_count += 1
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                data=SimpleNamespace(outputs={"deduped": True}),
+                status=SimpleNamespace(code=200, message=None),
+            )
+
+    router = ToolsRouter(
+        run_admission=NoopRunAdmission(),
+        tools_service=SimpleNamespace(),
+        workflows_service=CountingWorkflowsService(),
+        workflow_heartbeat_interval_s=0.02,
+    )
+    project_id = str(uuid4())
+    user_id = str(uuid4())
+
+    def _same_parent_req():
+        return SimpleNamespace(
+            state=SimpleNamespace(
+                project_id=project_id,
+                user_id=user_id,
+                run_envelope=make_envelope(run_id="parent-run-77"),
+            ),
+            headers={"accept": "application/x-ndjson"},
+        )
+
+    res1 = await router._call_workflow_tool(
+        request=_same_parent_req(),
+        body=_call("workflow.variant.creative", {"x": 1}),
+    )
+    aiter1 = res1.body_iterator.__aiter__()
+    await aiter1.__anext__()
+    await started.wait()
+
+    res2 = await router._call_workflow_tool(
+        request=_same_parent_req(),
+        body=_call("workflow.variant.creative", {"x": 1}),
+    )
+    aiter2 = res2.body_iterator.__aiter__()
+    await aiter2.__anext__()
+
+    # Closing subscriber 1 must NOT cancel the child while subscriber 2 is attached.
+    await aiter1.aclose()
+    release.set()
+
+    frames2 = []
+    async for chunk in aiter2:
+        text = chunk.decode() if isinstance(chunk, bytes) else chunk
+        for line in text.splitlines():
+            if line.strip():
+                frames2.append(json.loads(line))
+
+    assert invoke_count == 1
+    terminal = [f for f in frames2 if f.get("kind") == "result"]
+    assert len(terminal) == 1
+    assert json.loads(terminal[0]["call"]["data"]["content"]) == {"deduped": True}
+
+
+async def test_ndjson_stream_surfaces_502_error_frame_on_invoke_exception():
+    router = ToolsRouter(
+        run_admission=NoopRunAdmission(),
+        tools_service=SimpleNamespace(),
+        workflows_service=FakeWorkflowsService(raises=RuntimeError("upstream down")),
+        workflow_heartbeat_interval_s=0.05,
+    )
+    req = _request()
+    req.headers = {"accept": "application/x-ndjson"}
+
+    res = await router._call_workflow_tool(
+        request=req,
+        body=_call("workflow.variant.creative", {}),
+    )
+    frames = []
+    async for chunk in res.body_iterator:
+        text = chunk.decode() if isinstance(chunk, bytes) else chunk
+        for line in text.splitlines():
+            if line.strip():
+                frames.append(json.loads(line))
+
+    errors = [f for f in frames if f.get("kind") == "error"]
+    assert len(errors) == 1
+    assert errors[0]["status"] == 502

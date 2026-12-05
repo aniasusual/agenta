@@ -1,115 +1,22 @@
+import asyncio
 import html as html_lib
-from inspect import isawaitable
 import json
 import re
-from datetime import datetime, timezone
+import time
+from datetime import UTC, datetime
 from functools import wraps
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from inspect import isawaitable
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse
 
-from oss.src.core.access.principals import access_denied_error
-from oss.src.core.secrets.dtos import SecretOwner
-from oss.src.apis.fastapi.shared.personal import require_person, signed_in_person
-from oss.src.core.account_choices.policy import personal_accounts_enabled
-from oss.src.core.access.service import get_access_service
-from oss.src.core.access.types import AccessDenied
-from oss.src.core.access.dtos import RunEnvelope
-from oss.src.core.access.principals import child_envelope
-from oss.src.core.sharing.admission import CHILD_RUN_BOUNDARY, RunAdmission
-from oss.src.core.sharing.types import AdmissionDenied
-from oss.src.middlewares.auth import request_run_envelope
-from oss.src.utils.exceptions import intercept_exceptions
-from oss.src.utils.logging import get_module_logger
-from oss.src.utils.caching import get_cache, invalidate_cache, set_cache
-
-from oss.src.apis.fastapi.tools.models import (
-    ToolCatalogActionResponse,
-    ToolCatalogActionsResponse,
-    ToolCatalogCategoriesResponse,
-    ToolCatalogIntegrationResponse,
-    ToolCatalogIntegrationsResponse,
-    ToolCatalogProviderResponse,
-    ToolCatalogProvidersResponse,
-    #
-    ToolConnectionCreateRequest,
-    ToolConnectionResponse,
-    ToolConnectionsResponse,
-    #
-    ToolCallResponse,
-    #
-    ToolResolveRequest,
-    ToolResolveResponse,
-    #
-    CapabilitiesQuery,
-)
-
-from oss.src.core.shared.dtos import Status
-from oss.src.core.tools.dtos import (
-    ToolCatalogActionDetails,  # noqa: F401
-    ToolCatalogProviderDetails,  # noqa: F401
-    ToolCatalogIntegrationDetails,  # noqa: F401
-    #
-    ToolCall,
-    ToolConnection,
-    ToolResult,
-    ToolResultData,
-    #
-    AgentError,
-    GatewaySearchResults,
-    #
-    CapabilitiesResult,
-)
-from oss.src.core.tools.exceptions import (
-    ActionNotFoundError,
-    AdapterError,
-    ConnectionInactiveError,
-    ConnectionInvalidError,
-    ConnectionNotFoundError,
-    DiscoveryUnsupportedError,
-    ProviderNotConfiguredError,
-    ProviderNotFoundError,
-    ToolKeyNotFoundError,
-    ToolNotInIntegrationError,
-    ToolSlugInvalidError,
-)
-from oss.src.core.tools.service import (
-    ToolsService,
-)
-from oss.src.core.gateway.connections.exceptions import (
-    AdapterError as ConnectionAdapterError,
-)
-from oss.src.core.gateway.connections.utils import decode_oauth_state
-from oss.src.core.workflows.service import WorkflowsService
-from oss.src.core.mounts.service import MountsService
-from oss.src.core.tracing.service import TracingService
-from oss.src.core.tools.exceptions import PlatformToolHandlerError
-from oss.src.core.tools.platform_handlers import (
-    COMMIT_REVISION_CALL_REF,
-    CREATE_APP_CALL_REF,
-    LIST_STARTERS_CALL_REF,
-    READ_CONFIG_CALL_REF,
-    required_agent_owner,
-    required_envelope,
-    dispatch_platform_tool_handler,
-    is_reserved_agenta_call_ref,
-    required_elevated_permission,
-)
-from oss.src.core.workflows.dtos import (
-    WorkflowServiceRequest,
-    WorkflowServiceRequestData,
-)
-from oss.src.core.shared.dtos import Reference
-from oss.src.utils.env import env
-
-from oss.src.core.access.permissions.types import Permission
-from oss.src.core.access.permissions.service import check_action_access
 from oss.src.apis.fastapi.shared.exceptions import FORBIDDEN_EXCEPTION
+from oss.src.apis.fastapi.shared.personal import require_person, signed_in_person
 from oss.src.apis.fastapi.sharing.utils import (
     agent_owner_for_request,
     allow_agent,
@@ -118,7 +25,90 @@ from oss.src.apis.fastapi.sharing.utils import (
     not_found_exception,
     session_resource,
 )
+from oss.src.apis.fastapi.tools.models import (
+    CapabilitiesQuery,
+    ToolCallResponse,
+    ToolCatalogActionResponse,
+    ToolCatalogActionsResponse,
+    ToolCatalogCategoriesResponse,
+    ToolCatalogIntegrationResponse,
+    ToolCatalogIntegrationsResponse,
+    ToolCatalogProviderResponse,
+    ToolCatalogProvidersResponse,
+    ToolConnectionCreateRequest,
+    ToolConnectionResponse,
+    ToolConnectionsResponse,
+    ToolResolveRequest,
+    ToolResolveResponse,
+)
+from oss.src.core.access.dtos import RunEnvelope
+from oss.src.core.access.permissions.service import check_action_access
+from oss.src.core.access.permissions.types import Permission
 from oss.src.core.access.permissions.types import Permission as _Permission
+from oss.src.core.access.principals import access_denied_error, child_envelope
+from oss.src.core.access.service import get_access_service
+from oss.src.core.access.types import AccessDenied
+from oss.src.core.account_choices.policy import personal_accounts_enabled
+from oss.src.core.gateway.connections.exceptions import (
+    AdapterError as ConnectionAdapterError,
+)
+from oss.src.core.gateway.connections.utils import decode_oauth_state
+from oss.src.core.mounts.service import MountsService
+from oss.src.core.secrets.dtos import SecretOwner
+from oss.src.core.shared.dtos import Reference, Status
+from oss.src.core.sharing.admission import CHILD_RUN_BOUNDARY, RunAdmission
+from oss.src.core.sharing.types import AdmissionDenied
+from oss.src.core.tools.dtos import (
+    AgentError,
+    CapabilitiesResult,
+    GatewaySearchResults,
+    ToolCall,
+    ToolCatalogActionDetails,  # noqa: F401
+    ToolCatalogIntegrationDetails,  # noqa: F401
+    ToolCatalogProviderDetails,  # noqa: F401
+    ToolConnection,
+    ToolResult,
+    ToolResultData,
+)
+from oss.src.core.tools.exceptions import (
+    ActionNotFoundError,
+    AdapterError,
+    ConnectionInactiveError,
+    ConnectionInvalidError,
+    ConnectionNotFoundError,
+    DiscoveryUnsupportedError,
+    PlatformToolHandlerError,
+    ProviderNotConfiguredError,
+    ProviderNotFoundError,
+    ToolKeyNotFoundError,
+    ToolNotInIntegrationError,
+    ToolSlugInvalidError,
+)
+from oss.src.core.tools.platform_handlers import (
+    COMMIT_REVISION_CALL_REF,
+    CREATE_APP_CALL_REF,
+    LIST_STARTERS_CALL_REF,
+    READ_CONFIG_CALL_REF,
+    dispatch_platform_tool_handler,
+    is_reserved_agenta_call_ref,
+    required_agent_owner,
+    required_elevated_permission,
+    required_envelope,
+)
+from oss.src.core.tools.service import (
+    ToolsService,
+)
+from oss.src.core.tracing.service import TracingService
+from oss.src.core.workflows.dtos import (
+    WorkflowServiceRequest,
+    WorkflowServiceRequestData,
+)
+from oss.src.core.workflows.service import WorkflowsService
+from oss.src.middlewares.auth import request_run_envelope
+from oss.src.utils.caching import get_cache, invalidate_cache, set_cache
+from oss.src.utils.env import env
+from oss.src.utils.exceptions import intercept_exceptions
+from oss.src.utils.logging import get_module_logger
 
 # A workflow referenced as an agent tool (a ``type:"reference"`` tool) carries this call_ref
 # prefix. Distinct from the Composio 5-segment grammar (``tools.{provider}.{integration}.
@@ -140,7 +130,7 @@ ConnectionScope = Literal["project", "user"]
 log = get_module_logger(__name__)
 
 
-def _upstream_status(error: AdapterError) -> Optional[int]:
+def _upstream_status(error: AdapterError) -> int | None:
     """The provider's own HTTP status, when the failure carries one."""
     cause = error.__cause__
     if isinstance(cause, httpx.HTTPStatusError) and cause.response is not None:
@@ -209,7 +199,7 @@ def _tool_result(
     body: ToolCall,
     content: str,
     successful: bool,
-    message: Optional[str] = None,
+    message: str | None = None,
 ) -> ToolCallResponse:
     """Wrap a tool result for the caller, echoing the call id it must be matched to."""
     return ToolCallResponse(
@@ -220,7 +210,7 @@ def _tool_result(
                 content=content,
             ),
             status=Status(
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
                 code="STATUS_CODE_OK" if successful else "STATUS_CODE_ERROR",
                 message=message,
             ),
@@ -264,7 +254,7 @@ async def _deny_child_run(
     *,
     body: ToolCall,
     child: RunEnvelope,
-) -> Optional[ToolCallResponse]:
+) -> ToolCallResponse | None:
     """A child run is rechecked as the parent's principal (`RUN_WORKFLOWS`). A refusal
     is a tool result the model can read, not an HTTP error."""
 
@@ -319,7 +309,7 @@ _SESSION_TARGET_ACTIONS = {
 _AGENT_ARTIFACT_TARGETS = {LIST_STARTERS_CALL_REF}
 
 
-def _arguments_dict(arguments: Any) -> Optional[dict]:
+def _arguments_dict(arguments: Any) -> dict | None:
     if isinstance(arguments, dict):
         return dict(arguments)
     if isinstance(arguments, str):
@@ -401,12 +391,19 @@ async def _checked_reserved_arguments(
     return arguments
 
 
-def _child_run_envelope(request: Request) -> Optional[RunEnvelope]:
+def _child_run_envelope(request: Request) -> RunEnvelope | None:
     """The envelope of a run this request starts as a tool call: the parent's
     principal, authority and sender; origin `child`; the parent's run id."""
 
     parent = request_run_envelope(request)
     return child_envelope(parent=parent) if parent is not None else None
+
+
+class _WorkflowToolFlight:
+    def __init__(self, key: tuple[str, str, str] | None, task: "asyncio.Task[Any]"):
+        self.key = key
+        self.task = task
+        self.subscribers = 0
 
 
 class ToolsRouter:
@@ -415,9 +412,10 @@ class ToolsRouter:
         *,
         tools_service: ToolsService,
         run_admission: RunAdmission,
-        workflows_service: Optional[WorkflowsService] = None,
-        tracing_service: Optional[TracingService] = None,
-        mounts_service: Optional[MountsService] = None,
+        workflows_service: WorkflowsService | None = None,
+        tracing_service: TracingService | None = None,
+        mounts_service: MountsService | None = None,
+        workflow_heartbeat_interval_s: float = 5.0,
     ):
         self.tools_service = tools_service
         # Admits each child run (the parent's principal and the child's agent).
@@ -429,7 +427,10 @@ class ToolsRouter:
         self.tracing_service = tracing_service
         # Drive-backed platform handlers (create_app, list_starters) write through it.
         self.mounts_service = mounts_service
-
+        self._workflow_heartbeat_interval_s = max(
+            0.005, float(workflow_heartbeat_interval_s)
+        )
+        self._workflow_flights: dict[tuple[str, str, str], _WorkflowToolFlight] = {}
         self.router = APIRouter()
 
         # --- Tool Catalog ---
@@ -690,11 +691,11 @@ class ToolsRouter:
         request: Request,
         provider_key: str,
         *,
-        search: Optional[str] = Query(default=None),
-        sort_by: Optional[str] = Query(default=None),
-        category: Optional[str] = Query(default=None),
-        limit: Optional[int] = Query(default=None),
-        cursor: Optional[str] = Query(default=None),
+        search: str | None = Query(default=None),
+        sort_by: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        limit: int | None = Query(default=None),
+        cursor: str | None = Query(default=None),
         full_details: bool = Query(default=False),
     ) -> ToolCatalogIntegrationsResponse:
         has_permission = await check_action_access(
@@ -858,10 +859,10 @@ class ToolsRouter:
         provider_key: str,
         integration_key: str,
         *,
-        query: Optional[str] = Query(default=None),
-        categories: Optional[List[str]] = Query(default=None),
-        limit: Optional[int] = Query(default=None),
-        cursor: Optional[str] = Query(default=None),
+        query: str | None = Query(default=None),
+        categories: list[str] | None = Query(default=None),
+        limit: int | None = Query(default=None),
+        cursor: str | None = Query(default=None),
         full_details: bool = Query(default=False),
     ) -> ToolCatalogActionsResponse:
         has_permission = await check_action_access(
@@ -1005,8 +1006,8 @@ class ToolsRouter:
         self,
         request: Request,
         *,
-        provider_key: Optional[str] = Query(default=None),
-        integration_key: Optional[str] = Query(default=None),
+        provider_key: str | None = Query(default=None),
+        integration_key: str | None = Query(default=None),
         scope: ConnectionScope = Query(default="project"),
     ) -> ToolConnectionsResponse:
         """Query connections with optional filtering. `scope=user`: the caller's own
@@ -1052,7 +1053,7 @@ class ToolsRouter:
         """Create a new tool connection. `scope=user`: the caller's own connection, in
         the request's organization. A person's first connection for an integration
         becomes their default."""
-        owner: Optional[SecretOwner] = None
+        owner: SecretOwner | None = None
         if scope == "user":
             organization_id, user_id = require_person(request)
             owner = SecretOwner.for_user(
@@ -1084,7 +1085,6 @@ class ToolsRouter:
             connection = await self.tools_service.create_connection(
                 project_id=UUID(request.state.project_id),
                 user_id=UUID(request.state.user_id),
-                #
                 connection_create=body.connection,
                 owner=owner,
             )
@@ -1227,7 +1227,7 @@ class ToolsRouter:
 
     async def _connection_owner(
         self, request: Request, connection_id: UUID, *, permission: Permission
-    ) -> Tuple[Optional[SecretOwner], Optional[ToolConnection]]:
+    ) -> tuple[SecretOwner | None, ToolConnection | None]:
         """Who a by-id route acts for, and the caller's own row when it is one. An id
         names one row: the caller's own row (a signed-in person; with the switch off that
         answers 403 `personal_accounts_disabled`), or else a row of the request's project
@@ -1255,10 +1255,10 @@ class ToolsRouter:
         self,
         request: Request,
         *,
-        connected_account_id: Optional[str] = Query(default=None),
-        status: Optional[str] = Query(default=None),
-        error_message: Optional[str] = Query(default=None),
-        state: Optional[str] = Query(default=None),
+        connected_account_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        error_message: str | None = Query(default=None),
+        state: str | None = Query(default=None),
     ) -> HTMLResponse:
         """Handle OAuth callback from Composio."""
         # Decode the HMAC-signed state up front to recover BOTH the project scope and the
@@ -1303,7 +1303,7 @@ class ToolsRouter:
 
         # Activation is project-scoped, so a missing/invalid state is fatal — we never
         # activate without a resolved project_id.
-        project_id: Optional[UUID] = None
+        project_id: UUID | None = None
         if state_payload is not None:
             try:
                 project_id = UUID(state_payload["project_id"])
@@ -1519,7 +1519,7 @@ class ToolsRouter:
         request: Request,
         *,
         body: ToolCall,
-    ) -> ToolCallResponse:
+    ) -> ToolCallResponse | Response:
         """Call a tool action with a connection."""
         has_permission = await check_action_access(
             user_uid=request.state.user_id,
@@ -1628,7 +1628,7 @@ class ToolsRouter:
                 content=json.dumps(execution_result.model_dump()),
             ),
             status=Status(
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
                 code="STATUS_CODE_OK"
                 if execution_result.successful
                 else "STATUS_CODE_ERROR",
@@ -1726,7 +1726,7 @@ class ToolsRouter:
                 ),
             ),
             status=Status(
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
                 code="STATUS_CODE_OK" if response.ok else "STATUS_CODE_ERROR",
                 message=response.message,
             ),
@@ -1946,7 +1946,7 @@ class ToolsRouter:
         )
 
     @staticmethod
-    def _validate_slug_segments(*, segments: List[str]) -> None:
+    def _validate_slug_segments(*, segments: list[str]) -> None:
         """Reject any call_ref segment with characters outside the safe slug allowlist."""
         for segment in segments:
             if not _SLUG_SEGMENT_RE.fullmatch(segment):
@@ -2059,20 +2059,147 @@ class ToolsRouter:
         except AdmissionDenied as refusal:
             return _admission_error_result(body=body, child=child, refusal=refusal)
 
-        try:
-            response = await self.workflows_service.invoke_workflow(
-                project_id=project_id,
-                user_id=UUID(request.state.user_id),
-                request=invoke_request,
-                envelope=child,
-            )
-        except Exception as e:
-            log.error("Workflow tool invocation failed", exc_info=True)
-            raise HTTPException(
-                status_code=502,
-                detail=f"Workflow tool '{slug}' invocation failed.",
-            ) from e
+        invoke_fn = (
+            getattr(self.workflows_service, "invoke_workflow_live", None)
+            or self.workflows_service.invoke_workflow
+        )
+        user_id = UUID(request.state.user_id)
+        timeout_s = float(env.runner.workflow_tools_timeout_seconds)
 
+        accept_header = (request.headers.get("accept") or "").lower()
+        wants_ndjson = "application/x-ndjson" in accept_header
+
+        if not wants_ndjson:
+            try:
+                response = await invoke_fn(
+                    project_id=project_id,
+                    user_id=user_id,
+                    request=invoke_request,
+                    envelope=child,
+                    timeout_s=timeout_s,
+                )
+            except Exception as e:
+                log.exception("Workflow tool invocation failed")
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Workflow tool '{slug}' invocation failed.",
+                ) from e
+
+            return await self._build_workflow_tool_call_response(
+                request=request,
+                body=body,
+                response=response,
+            )
+
+        parent_run_id = child.context.parent_run_id
+        flight_key: tuple[str, str, str] | None = (
+            (str(project_id), parent_run_id, body.data.id)
+            if parent_run_id and body.data.id
+            else None
+        )
+
+        def _get_or_create_flight() -> _WorkflowToolFlight:
+            if flight_key is not None:
+                existing = self._workflow_flights.get(flight_key)
+                if existing is not None and not existing.task.done():
+                    return existing
+
+            task = asyncio.create_task(
+                invoke_fn(
+                    project_id=project_id,
+                    user_id=user_id,
+                    request=invoke_request,
+                    envelope=child,
+                    timeout_s=timeout_s,
+                )
+            )
+            created = _WorkflowToolFlight(flight_key, task)
+            if flight_key is not None:
+                self._workflow_flights[flight_key] = created
+
+                def _cleanup(_done_task: "asyncio.Task[Any]") -> None:
+                    if self._workflow_flights.get(flight_key) is created:
+                        self._workflow_flights.pop(flight_key, None)
+
+                task.add_done_callback(_cleanup)
+            return created
+
+        async def _ndjson_stream():
+            flight = _get_or_create_flight()
+            flight.subscribers += 1
+            try:
+                yield (
+                    json.dumps({"kind": "heartbeat", "ts": int(time.time() * 1000)})
+                    + "\n"
+                )
+
+                while not flight.task.done():
+                    await asyncio.wait(
+                        {flight.task},
+                        timeout=self._workflow_heartbeat_interval_s,
+                    )
+                    if not flight.task.done():
+                        yield (
+                            json.dumps(
+                                {"kind": "heartbeat", "ts": int(time.time() * 1000)}
+                            )
+                            + "\n"
+                        )
+
+                try:
+                    response = flight.task.result()
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    log.exception("Workflow tool invocation failed")
+                    yield (
+                        json.dumps(
+                            {
+                                "kind": "error",
+                                "status": 502,
+                                "detail": f"Workflow tool '{slug}' invocation failed.",
+                            }
+                        )
+                        + "\n"
+                    )
+                    return
+
+                tool_call_response = await self._build_workflow_tool_call_response(
+                    request=request,
+                    body=body,
+                    response=response,
+                )
+                yield (
+                    json.dumps(
+                        {
+                            "kind": "result",
+                            "call": tool_call_response.call.model_dump(mode="json"),
+                        }
+                    )
+                    + "\n"
+                )
+            finally:
+                flight.subscribers = max(0, flight.subscribers - 1)
+                if flight.subscribers == 0 and not flight.task.done():
+                    flight.task.cancel()
+
+        return StreamingResponse(
+            _ndjson_stream(),
+            media_type="application/x-ndjson",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def _build_workflow_tool_call_response(
+        self,
+        *,
+        request: Request,
+        body: ToolCall,
+        response: Any,
+    ) -> ToolCallResponse:
         status_code = response.status.code if response.status else 200
         successful = status_code is not None and 200 <= status_code < 300
         outputs = response.data.outputs if response.data else None
@@ -2095,12 +2222,11 @@ class ToolsRouter:
                 content=json.dumps(outputs),
             ),
             status=Status(
-                timestamp=datetime.now(timezone.utc),
+                timestamp=datetime.now(UTC),
                 code="STATUS_CODE_OK" if successful else "STATUS_CODE_ERROR",
                 message=message,
             ),
         )
-
         return ToolCallResponse(call=result)
 
 
@@ -2159,13 +2285,13 @@ def _json_for_inline_script(value: Any) -> str:
 def _oauth_card(
     *,
     success: bool,
-    integration_label: Optional[str] = None,
-    integration_logo: Optional[str] = None,
-    integration_url: Optional[str] = None,
-    agenta_url: Optional[str] = None,
-    error: Optional[str] = None,
-    slug: Optional[str] = None,
-    integration_key: Optional[str] = None,
+    integration_label: str | None = None,
+    integration_logo: str | None = None,
+    integration_url: str | None = None,
+    agenta_url: str | None = None,
+    error: str | None = None,
+    slug: str | None = None,
+    integration_key: str | None = None,
 ) -> str:
     # HTML-escape all provider-supplied strings before interpolation.
     safe_label = html_lib.escape(integration_label) if integration_label else None
@@ -2185,7 +2311,7 @@ def _oauth_card(
     # once (an agent may request multiple connections in one turn); without this, every
     # open connect widget would settle on the first completion. Absent keys keep older
     # openers working (they ignore the extra fields).
-    oauth_complete_payload: Dict[str, str] = {"type": "tools:oauth:complete"}
+    oauth_complete_payload: dict[str, str] = {"type": "tools:oauth:complete"}
     if slug:
         oauth_complete_payload["slug"] = slug
     if integration_key:
@@ -2201,7 +2327,7 @@ def _oauth_card(
     if success and (agenta_favicon or safe_logo):
         onerror_js = "this.style.display='none'"
         agenta_img = (
-            f'<img src="{agenta_favicon}" alt="Agenta" class="logo logo-sm" onerror="{onerror_js}" />'  # noqa: E501
+            f'<img src="{agenta_favicon}" alt="Agenta" class="logo logo-sm" onerror="{onerror_js}" />'
             if agenta_favicon
             else '<div class="logo-placeholder">A</div>'
         )
@@ -2225,23 +2351,23 @@ def _oauth_card(
     # Single-line heading or error message
     if success:
         name = safe_label or "the integration"
-        heading_html = f'<p class="h-line"><strong>Agenta</strong> successfully connected to <strong>{name}</strong></p>'  # noqa: E501
+        heading_html = f'<p class="h-line"><strong>Agenta</strong> successfully connected to <strong>{name}</strong></p>'
     else:
         heading_html = f'<p class="h-error">{safe_error or "Something went wrong"}</p>'
 
     agenta_btn = (
-        '<button id="agenta-return-btn" type="button" class="btn btn-primary" onclick="returnToAgenta(event);">Return to Agenta</button>'  # noqa: E501
+        '<button id="agenta-return-btn" type="button" class="btn btn-primary" onclick="returnToAgenta(event);">Return to Agenta</button>'
         if safe_agenta_url
         else ""
     )
     go_to_label = f"Go to {safe_label}" if safe_label else "Go to Integration"
     integration_btn = (
-        f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">{go_to_label}</a>'  # noqa: E501
+        f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">{go_to_label}</a>'
         if safe_url
         else ""
     )
     auto_return_html = (
-        '<p id="auto-return-text" class="auto-return">This tab will close automatically in 5 seconds...</p>'  # noqa: E501
+        '<p id="auto-return-text" class="auto-return">This tab will close automatically in 5 seconds...</p>'
         if success and safe_agenta_url
         else ""
     )

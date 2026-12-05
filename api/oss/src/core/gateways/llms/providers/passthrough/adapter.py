@@ -1,12 +1,13 @@
 """Relay LLM requests while preserving provider request and response bodies."""
 
+import asyncio
 import json
 from collections import OrderedDict
-from typing import Any, AsyncIterator, Dict, Optional, Tuple
+from collections.abc import AsyncIterator
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-
 from oss.src.core.gateways.cleanup import run_shielded
 from oss.src.core.gateways.dtos import (
     CredentialEchoDetected,
@@ -14,8 +15,8 @@ from oss.src.core.gateways.dtos import (
     CredentialEchoScanner,
     credential_echo_envelope,
     injected_credential_values,
-    secret_credential_values,
     outbound_headers,
+    secret_credential_values,
 )
 from oss.src.core.gateways.egress import (
     EgressRefusedError,
@@ -37,19 +38,19 @@ from oss.src.core.gateways.llms.providers.passthrough.routing import (
     build_url,
     vertex_gemini_native_url,
 )
-from oss.src.core.gateways.llms.providers.passthrough.upstream_errors import (
-    relay_upstream_errors,
-)
 from oss.src.core.gateways.llms.providers.passthrough.static_fields import (
     apply_static_fields,
+    default_gemini_thinking,
     encode_thought_signatures,
     is_gemini_chat,
-    default_gemini_thinking,
     move_gemini_thoughts,
     normalize_gemini_thinking,
     nudge_stalled_chat,
     nudge_stalled_gemini,
     stream_gemini_thoughts,
+)
+from oss.src.core.gateways.llms.providers.passthrough.upstream_errors import (
+    relay_upstream_errors,
 )
 from oss.src.core.gateways.llms.types import LLMUpstreamError, LLMUpstreamTimeoutError
 from oss.src.core.gateways.policy.dtos import (
@@ -80,7 +81,7 @@ class LLMUpstreamCredentialEchoError(LLMUpstreamError):
     `code` of its own so a harness can tell this apart from a plain upstream failure.
     """
 
-    def __init__(self, *, provider_key: Optional[str], status_code: Optional[int]):
+    def __init__(self, *, provider_key: str | None, status_code: int | None):
         self.envelope = credential_echo_envelope(target=provider_key)
         super().__init__(
             provider_key=provider_key,
@@ -92,10 +93,10 @@ class LLMUpstreamCredentialEchoError(LLMUpstreamError):
 async def _outbound_target(
     *,
     url: str,
-    headers: Dict[str, str],
+    headers: dict[str, str],
     route: LLMResolvedRoute,
-    secret: Optional[ResolvedSecret],
-) -> Tuple[EgressTarget, Tuple[bytes, ...]]:
+    secret: ResolvedSecret | None,
+) -> tuple[EgressTarget, tuple[bytes, ...]]:
     """The checked, pinned target and the credential values its headers carry.
 
     Layered caller, then endpoint, then authentication, so what the gateway injects wins
@@ -124,7 +125,7 @@ async def _outbound_target(
 
 
 # Usage fields differ by protocol but are read without rewriting the response.
-def _usage_from_payload(payload: Any, protocol: LLMProtocol) -> Optional[GatewayUsage]:
+def _usage_from_payload(payload: Any, protocol: LLMProtocol) -> GatewayUsage | None:
     if not isinstance(payload, dict):
         return None
 
@@ -192,7 +193,7 @@ def _usage_from_payload(payload: Any, protocol: LLMProtocol) -> Optional[Gateway
     )
 
 
-def _gemini_usage(metadata: Any) -> Optional[GatewayUsage]:
+def _gemini_usage(metadata: Any) -> GatewayUsage | None:
     """A native Gemini call's usage from its `usageMetadata`, which only the last event of a
     stream carries in full.
 
@@ -219,8 +220,8 @@ def _gemini_usage(metadata: Any) -> Optional[GatewayUsage]:
 
 
 def _merge_usage(
-    base: Optional[GatewayUsage], later: Optional[GatewayUsage]
-) -> Optional[GatewayUsage]:
+    base: GatewayUsage | None, later: GatewayUsage | None
+) -> GatewayUsage | None:
     """One call's usage, assembled from however many frames carried a piece of it.
 
     Field by field, the later value wins where it has one. That is what turns Anthropic's
@@ -256,7 +257,7 @@ def _body_payload(content: bytes) -> Any:
         return None
 
 
-def _usage_from_body(content: bytes, protocol: LLMProtocol) -> Optional[GatewayUsage]:
+def _usage_from_body(content: bytes, protocol: LLMProtocol) -> GatewayUsage | None:
     return _usage_from_payload(_body_payload(content), protocol)
 
 
@@ -302,15 +303,15 @@ class _StreamReader:
         protocol: LLMProtocol,
         *,
         sign: bool = False,
-        thoughts: Optional[bool] = None,
-        provider_key: Optional[str] = None,
+        thoughts: bool | None = None,
+        provider_key: str | None = None,
     ) -> None:
         self._protocol = protocol
         self._sign = sign
         self._thoughts = thoughts
         self._provider_key = provider_key
         self._buffer = b""
-        self.usage: Optional[GatewayUsage] = None
+        self.usage: GatewayUsage | None = None
 
     def feed(self, chunk: bytes) -> bytes:
         """Read `chunk` and return the bytes to relay for it."""
@@ -387,13 +388,13 @@ class RelayLLMAdapter(LLMUpstreamInterface):
     its connections retire on their own once the last reader is finished.
     """
 
-    def __init__(self, *, client: Optional[httpx.AsyncClient] = None) -> None:
+    def __init__(self, *, client: httpx.AsyncClient | None = None) -> None:
         # A caller (every test) passes a client to install its transport. Only the transport
         # is adopted: the adapter has to own its clients to key them by origin.
-        self._transport: Optional[httpx.AsyncBaseTransport] = getattr(
+        self._transport: httpx.AsyncBaseTransport | None = getattr(
             client, "_transport", None
         )
-        self._clients: "OrderedDict[str, httpx.AsyncClient]" = OrderedDict()
+        self._clients: OrderedDict[str, httpx.AsyncClient] = OrderedDict()
 
     def _client_for(self, origin: str) -> httpx.AsyncClient:
         existing = self._clients.get(origin)
@@ -414,11 +415,10 @@ class RelayLLMAdapter(LLMUpstreamInterface):
         self,
         *,
         route: LLMResolvedRoute,
-        secret: Optional[ResolvedSecret],
-        #
+        secret: ResolvedSecret | None,
         context: LLMCallContext,
         body: bytes,
-        headers: Dict[str, str],
+        headers: dict[str, str],
     ) -> LLMRelayResult:
         if context.protocol == LLMProtocol.GEMINI:
             # The built-in Gemini endpoint's native door (`docs/design/gemini-native-door`):
@@ -483,7 +483,15 @@ class RelayLLMAdapter(LLMUpstreamInterface):
         )
 
         try:
-            response = await client.send(request, stream=True)
+            connect_backoffs = (0.3, 0.7)
+            for attempt in range(len(connect_backoffs) + 1):
+                try:
+                    response = await client.send(request, stream=True)
+                    break
+                except httpx.ConnectError:
+                    if attempt >= len(connect_backoffs):
+                        raise
+                    await asyncio.sleep(connect_backoffs[attempt])
         except httpx.TimeoutException as exc:
             raise LLMUpstreamTimeoutError(provider_key=route.provider_key) from exc
         except httpx.RequestError as exc:
@@ -564,7 +572,7 @@ class RelayLLMAdapter(LLMUpstreamInterface):
         result: LLMRelayResult,
         protocol: LLMProtocol,
         scanner: CredentialEchoScanner,
-        provider_key: Optional[str],
+        provider_key: str | None,
         sign: bool,
     ) -> AsyncIterator[bytes]:
         try:
@@ -595,9 +603,9 @@ class RelayLLMAdapter(LLMUpstreamInterface):
         result: LLMRelayResult,
         protocol: LLMProtocol,
         scanner: CredentialEchoScanner,
-        provider_key: Optional[str],
+        provider_key: str | None,
         sign: bool,
-        thoughts: Optional[bool] = None,
+        thoughts: bool | None = None,
     ) -> AsyncIterator[bytes]:
         # Off a Gemini route, preserve upstream SSE chunk boundaries while reading usage
         # out of the frames as they pass. Bytes reach the caller only once they cannot
@@ -643,7 +651,7 @@ class RelayLLMAdapter(LLMUpstreamInterface):
 
 
 async def _timed_bytes(
-    response: httpx.Response, provider_key: Optional[str]
+    response: httpx.Response, provider_key: str | None
 ) -> AsyncIterator[bytes]:
     """The response's bytes, with a read that outlasts the timeout raised as the gateway's own."""
     try:

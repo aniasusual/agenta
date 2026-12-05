@@ -1,13 +1,12 @@
-import os
 import hashlib
+import os
 import warnings
-from typing import List, Literal, Optional
-from uuid import getnode
 from json import loads
-from urllib.parse import urlparse, quote_plus
+from typing import Literal
+from urllib.parse import quote_plus, urlparse
+from uuid import getnode
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-
 
 _TRUTHY = {"true", "1", "t", "y", "yes", "on", "enable", "enabled"}
 _LICENSE = "ee" if os.getenv("AGENTA_LICENSE") == "ee" else "oss"
@@ -1671,7 +1670,7 @@ _SANDBOX_LOCAL_WARNED = False
 _KNOWN_SANDBOX_PROVIDERS = ("local", "daytona", "inprocess")
 
 
-def _parse_enabled_sandbox_providers(raw: Optional[str]) -> List[str]:
+def _parse_enabled_sandbox_providers(raw: str | None) -> list[str]:
     """Parse ``AGENTA_RUNNER_ENABLED_SANDBOX_PROVIDERS`` with the runner's rules.
 
     Unset -> ``["local"]``; explicit empty invalid; ids normalized lowercase; unknown and
@@ -1708,7 +1707,7 @@ def _parse_enabled_sandbox_providers(raw: Optional[str]) -> List[str]:
     return ids
 
 
-def _parse_default_sandbox_provider(raw: Optional[str], enabled: List[str]) -> str:
+def _parse_default_sandbox_provider(raw: str | None, enabled: list[str]) -> str:
     """Parse ``AGENTA_RUNNER_DEFAULT_SANDBOX_PROVIDER``; unset -> ``local``; must be enabled."""
     value = (raw or "").strip().lower() or "local"
     if value not in _KNOWN_SANDBOX_PROVIDERS:
@@ -1724,14 +1723,14 @@ def _parse_default_sandbox_provider(raw: Optional[str], enabled: List[str]) -> s
     return value
 
 
-def _with_implied_sandbox_providers(ids: List[str]) -> List[str]:
+def _with_implied_sandbox_providers(ids: list[str]) -> list[str]:
     """``inprocess`` is enabled wherever ``daytona`` is (the runner's withImpliedProviders)."""
     if "daytona" in ids and "inprocess" not in ids:
         return [*ids, "inprocess"]
     return list(ids)
 
 
-def _enabled_sandbox_providers_default() -> List[str]:
+def _enabled_sandbox_providers_default() -> list[str]:
     return _with_implied_sandbox_providers(
         _parse_enabled_sandbox_providers(
             os.getenv("AGENTA_RUNNER_ENABLED_SANDBOX_PROVIDERS")
@@ -1746,6 +1745,18 @@ def _default_sandbox_provider_default() -> str:
     )
 
 
+def _workflow_tools_timeout_seconds_default() -> int:
+    seconds = _parse_optional_positive_int_env(
+        "AGENTA_AGENT_WORKFLOW_TOOLS_TIMEOUT_SECONDS"
+    )
+    if seconds is not None:
+        return seconds
+    millis = _parse_optional_positive_int_env("AGENTA_AGENT_WORKFLOW_TOOLS_TIMEOUT")
+    if millis is not None:
+        return max(1, (millis + 999) // 1000)
+    return 1200
+
+
 class RunnerConfig(BaseModel):
     """Agent runner (services/runner) sidecar configuration."""
 
@@ -1754,7 +1765,7 @@ class RunnerConfig(BaseModel):
     # The sandbox-provider registry the runner and API share. `local` is unconfined host bash —
     # not a tenant boundary; enabled by default for zero-config self-host. Canonical declaration;
     # services/oss and the SDK read the same variables directly with the same rules.
-    enabled_sandbox_providers: List[str] = Field(
+    enabled_sandbox_providers: list[str] = Field(
         default_factory=_enabled_sandbox_providers_default
     )
     default_sandbox_provider: str = Field(
@@ -1766,9 +1777,11 @@ class RunnerConfig(BaseModel):
     # uses to reach the runner's HTTP surface. None/blank means kill only edits the Redis
     # nest + row (best-effort; the runner's own orphan sweep/TTL expiry still reclaims the
     # sandbox eventually, just not immediately).
-    internal_url: Optional[str] = os.getenv("AGENTA_RUNNER_INTERNAL_URL") or None
-    token: Optional[str] = os.getenv("AGENTA_RUNNER_TOKEN") or None
-
+    internal_url: str | None = os.getenv("AGENTA_RUNNER_INTERNAL_URL") or None
+    token: str | None = os.getenv("AGENTA_RUNNER_TOKEN") or None
+    workflow_tools_timeout_seconds: int = Field(
+        default_factory=_workflow_tools_timeout_seconds_default
+    )
     model_config = ConfigDict(extra="ignore")
 
     @model_validator(mode="after")
@@ -1856,6 +1869,18 @@ class StoreConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _parse_agent_mount_scope_env(name: str) -> Literal["agent", "project"]:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return "agent"
+    value = raw.strip().lower()
+    if value == "agent":
+        return "agent"
+    if value == "project":
+        return "project"
+    raise ValueError(f"{name} must be 'agent' or 'project', got {raw!r}")
+
+
 class MountsConfig(BaseModel):
     """Mounts-domain config. Store credentials live in StoreConfig."""
 
@@ -1884,6 +1909,11 @@ class MountsConfig(BaseModel):
         )
     )
 
+    agent_mount_scope: Literal["agent", "project"] = Field(
+        default_factory=lambda: _parse_agent_mount_scope_env(
+            "AGENTA_MOUNTS_AGENT_MOUNT_SCOPE"
+        )
+    )
     model_config = ConfigDict(extra="ignore")
 
 

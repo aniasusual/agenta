@@ -1,4 +1,3 @@
-from typing import Optional
 from uuid import UUID
 
 # Mount naming vocabulary. It lives here, below the service, because the protected-mount
@@ -6,6 +5,7 @@ from uuid import UUID
 # and in Python in `MountsService` — and the two must not be able to drift apart.
 RESERVED_SLUG_PREFIX = "__ag__"
 SESSION_SLUG_PREFIX = f"{RESERVED_SLUG_PREFIX}session__"
+PROJECT_MOUNT_SLUG_PREFIX = f"{RESERVED_SLUG_PREFIX}project__"
 ATTACHMENTS_MOUNT_NAME = "attachments"
 ATTACHMENTS_MOUNT_PURPOSE = "session_attachment_originals"
 
@@ -145,7 +145,7 @@ class MountPreconditionFailed(MountError):
     """An `If-Match` / `If-None-Match: *` condition on a file write or delete did not hold.
     `etag` is the object's current etag, or None when it does not exist."""
 
-    def __init__(self, etag: Optional[str] = None):
+    def __init__(self, etag: str | None = None):
         super().__init__("File precondition failed.")
         self.etag = etag
 

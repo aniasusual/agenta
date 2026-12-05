@@ -1,11 +1,12 @@
 import asyncio
 from bisect import bisect_left, bisect_right
-from contextlib import asynccontextmanager
 from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from posixpath import basename
 from re import sub
-from typing import AsyncIterator, TYPE_CHECKING, List, Optional, Protocol, Tuple
-from uuid import UUID, uuid4, uuid5, NAMESPACE_DNS
+from typing import TYPE_CHECKING, Optional, Protocol
+from uuid import NAMESPACE_DNS, UUID, uuid4, uuid5
 
 import pathspec
 
@@ -13,15 +14,15 @@ if TYPE_CHECKING:
     from oss.src.core.workflows.service import WorkflowsService
 
 from oss.src.core.mounts.dtos import (
-    MountArchiveSource,
+    MaterializeEntriesResult,
     Mount,
+    MountArchiveSource,
     MountCreate,
     MountCredentials,
     MountEdit,
     MountFile,
     MountFileContent,
     MountFileDeleted,
-    MaterializeEntriesResult,
     MountFileList,
     MountFileSeed,
     MountFileWritten,
@@ -30,12 +31,10 @@ from oss.src.core.mounts.dtos import (
     MountScope,
 )
 from oss.src.core.mounts.interfaces import MountsDAOInterface
-from oss.src.core.store.dtos import StoreObject
-from oss.src.core.store.storage import ObjectStore
-from oss.src.core.store.types import StoreObjectTooLarge, StorePreconditionFailed
 from oss.src.core.mounts.types import (
     ATTACHMENTS_MOUNT_NAME,
     ATTACHMENTS_MOUNT_PURPOSE,
+    PROJECT_MOUNT_SLUG_PREFIX,
     RESERVED_SLUG_PREFIX,
     SESSION_SLUG_PREFIX,
     MountArtifactIdInvalid,
@@ -53,6 +52,9 @@ from oss.src.core.mounts.types import (
     organization_storage_prefix,
 )
 from oss.src.core.shared.dtos import Reference, Windowing
+from oss.src.core.store.dtos import StoreObject
+from oss.src.core.store.storage import ObjectStore
+from oss.src.core.store.types import StoreObjectTooLarge, StorePreconditionFailed
 from oss.src.utils.caching import get_cache, set_cache
 from oss.src.utils.env import env
 from oss.src.utils.logging import get_module_logger
@@ -148,6 +150,18 @@ def mint_agent_slug(*, artifact_id: str, name: str) -> str:
     return f"{RESERVED_SLUG_PREFIX}agent__{canonical_artifact_id}__{slug_name}"
 
 
+def mint_project_mount_slug(*, name: str) -> str:
+    slug_name = slugify_mount_name(name)
+    return f"{PROJECT_MOUNT_SLUG_PREFIX}{slug_name}"
+
+
+def _workflow_uses_project_mount(workflow: object) -> bool:
+    meta = getattr(workflow, "meta", None)
+    if not isinstance(meta, dict):
+        return False
+    return meta.get("mount_scope") == "project" or isinstance(meta.get("crbn"), dict)
+
+
 def reject_reserved_slug(slug: str) -> None:
     """A caller may not author a slug in the reserved namespace (the service mints those)."""
     if slug.startswith(RESERVED_SLUG_PREFIX):
@@ -172,19 +186,19 @@ def validate_file_path(path: str) -> None:
             raise MountPathInvalid()
 
 
-def _zip_segments(path: str) -> List[str]:
+def _zip_segments(path: str) -> list[str]:
     """Split a zip entry path on BOTH separators — a backslash is a separator to Windows extractors,
     so `..\\x` traverses just like `../x`."""
     return path.replace("\\", "/").split("/")
 
 
-def _has_unsafe_zip_segment(segments: List[str]) -> bool:
+def _has_unsafe_zip_segment(segments: list[str]) -> bool:
     """True if any segment is empty / `.` / `..` — i.e. the path could traverse out of the zip root
     (zip-slip for whoever extracts)."""
     return any(s in ("", ".", "..") for s in segments)
 
 
-def _safe_zip_segments(path: str) -> List[str]:
+def _safe_zip_segments(path: str) -> list[str]:
     """Segments safe to place in a zip entry name: drop empty / `.` / `..` (both separators) so a
     prefix can't mint a `../x` or `..\\x` entry."""
     return [s for s in _zip_segments(path) if s not in ("", ".", "..")]
@@ -196,8 +210,8 @@ def _is_session_cwd_mount(mount: Mount) -> bool:
 
 
 def _resolve_zip_namespace(
-    work: List[Tuple[str, str, int, Optional[int]]],
-) -> List[Tuple[str, str, int, Optional[int]]]:
+    work: list[tuple[str, str, int, int | None]],
+) -> list[tuple[str, str, int, int | None]]:
     """Drop members that cannot coexist in ONE zip namespace.
 
     The archive carries no directory entries: `a/b` IMPLIES the directory `a`, so a member that is a
@@ -213,7 +227,7 @@ def _resolve_zip_namespace(
         for i in range(1, len(segments)):
             directories.add("/".join(segments[:i]))
 
-    resolved: List[Tuple[str, str, int, Optional[int]]] = []
+    resolved: list[tuple[str, str, int, int | None]] = []
     seen: set[str] = set()
     for member in work:
         zip_path = member[0]
@@ -287,7 +301,7 @@ def _is_hidden_path(path: str) -> bool:
 def _path_gitignored(
     rel_path: str,
     is_dir: bool,
-    specs: List[Tuple[str, "pathspec.PathSpec"]],
+    specs: list[tuple[str, "pathspec.PathSpec"]],
 ) -> bool:
     """Is `rel_path` ignored by any in-scope `.gitignore`?
 
@@ -327,9 +341,9 @@ def _path_gitignored(
 
 
 def _rollup_recent_entries(
-    files: List[MountFile],
-    limit: Optional[int],
-) -> List[MountFile]:
+    files: list[MountFile],
+    limit: int | None,
+) -> list[MountFile]:
     """Collapse a freshly-written directory into ONE folder row for the "recent files" view.
 
     Without this, a `git clone` / `pnpm install` (thousands of files stamped at once) floods the
@@ -403,7 +417,7 @@ def _rollup_recent_entries(
     chosen: dict[str, MountFile] = {}
     for f in files:
         segments = f.path.split("/")
-        rep: Optional[MountFile] = f
+        rep: MountFile | None = f
         for i in range(1, len(segments)):
             d = "/".join(segments[:i])
             if _cohesive(d):
@@ -446,11 +460,11 @@ class MountsService:
         self,
         *,
         mounts_dao: MountsDAOInterface,
-        mounts_store: Optional[ObjectStore] = None,
-        bucket: Optional[str] = None,
-        namespace: Optional[str] = None,
+        mounts_store: ObjectStore | None = None,
+        bucket: str | None = None,
+        namespace: str | None = None,
         workflows_service: Optional["WorkflowsService"] = None,
-        lock_engine: Optional[_MountMaterializeLock] = None,
+        lock_engine: _MountMaterializeLock | None = None,
     ):
         self.mounts_dao = mounts_dao
         self.mounts_store = mounts_store
@@ -477,7 +491,6 @@ class MountsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         mount_create: MountCreate,
     ) -> Mount:
         if mount_create.purpose is not None:
@@ -508,7 +521,6 @@ class MountsService:
         return await self.mounts_dao.create_mount(
             project_id=project_id,
             user_id=user_id,
-            #
             mount_create=mount_create,
         )
 
@@ -519,7 +531,7 @@ class MountsService:
         user_id: UUID,
         session_id: str,
         name: str = _SESSION_CWD_NAME,
-        purpose: Optional[str] = None,
+        purpose: str | None = None,
     ) -> Mount:
         """Bind (idempotently) one durable mount for a session, keyed by `name`.
 
@@ -551,10 +563,10 @@ class MountsService:
         *,
         project_id: UUID,
         artifact_id: str,
-    ) -> None:
+    ) -> object:
         """The bound artifact must exist in the project; static-catalog ids resolve in code, not the DB."""
         if self.workflows_service is None:
-            return
+            return None
 
         try:
             artifact_uuid = UUID(str(artifact_id))
@@ -563,7 +575,7 @@ class MountsService:
 
         static_catalog = self.workflows_service.static_catalog
         if static_catalog is not None and static_catalog.is_static_id(artifact_uuid):
-            return
+            return None
 
         workflow = await self.workflows_service.fetch_workflow(
             project_id=project_id,
@@ -572,6 +584,47 @@ class MountsService:
         )
         if workflow is None:
             raise MountArtifactNotFound(str(artifact_id))
+        return workflow
+
+    async def _uses_shared_project_mount(
+        self,
+        *,
+        project_id: UUID,
+        workflow: object,
+        slug_name: str,
+    ) -> bool:
+        if env.mounts.agent_mount_scope == "project" or _workflow_uses_project_mount(
+            workflow
+        ):
+            return True
+        if self.workflows_service is None:
+            return False
+        existing = await self.mounts_dao.fetch_mount_by_slug(
+            project_id=project_id,
+            slug=mint_project_mount_slug(name=slug_name),
+        )
+        return existing is not None
+
+    async def _resolve_agent_mount_lock_target(
+        self,
+        *,
+        project_id: UUID,
+        artifact_id: str,
+        name: str = "default",
+    ) -> str:
+        canonical_artifact_id = mint_agent_id(artifact_id=artifact_id)
+        slug_name = slugify_mount_name(name)
+        workflow = await self._verify_agent_artifact(
+            project_id=project_id,
+            artifact_id=canonical_artifact_id,
+        )
+        if await self._uses_shared_project_mount(
+            project_id=project_id,
+            workflow=workflow,
+            slug_name=slug_name,
+        ):
+            return mint_project_mount_slug(name=slug_name)
+        return mint_agent_slug(artifact_id=canonical_artifact_id, name=slug_name)
 
     async def get_or_create_agent_mount(
         self,
@@ -581,19 +634,28 @@ class MountsService:
         artifact_id: str,
         name: str = "default",
     ) -> Mount:
-        """Bind idempotently one durable mount for an artifact, keyed by name."""
-        await self._verify_agent_artifact(
-            project_id=project_id,
-            artifact_id=artifact_id,
-        )
-
-        slug_name = slugify_mount_name(name)
+        """Bind idempotently one durable mount for an artifact (or shared project workspace), keyed by name."""
         canonical_artifact_id = mint_agent_id(artifact_id=artifact_id)
-        mount_create = MountCreate(
-            slug=mint_agent_slug(artifact_id=artifact_id, name=name),
-            name=slug_name,
-            agent_id=canonical_artifact_id,
+        slug_name = slugify_mount_name(name)
+        workflow = await self._verify_agent_artifact(
+            project_id=project_id,
+            artifact_id=canonical_artifact_id,
         )
+        if await self._uses_shared_project_mount(
+            project_id=project_id,
+            workflow=workflow,
+            slug_name=slug_name,
+        ):
+            mount_create = MountCreate(
+                slug=mint_project_mount_slug(name=slug_name),
+                name=slug_name,
+            )
+        else:
+            mount_create = MountCreate(
+                slug=mint_agent_slug(artifact_id=canonical_artifact_id, name=slug_name),
+                name=slug_name,
+                agent_id=canonical_artifact_id,
+            )
         return await self.mounts_dao.upsert_mount(
             project_id=project_id,
             user_id=user_id,
@@ -605,13 +667,13 @@ class MountsService:
         self,
         *,
         project_id: UUID,
-        workflow_id: UUID,
+        lock_target: str,
     ) -> AsyncIterator[None]:
         if self.lock_engine is None:
             yield
             return
 
-        key = f"agenta:mount:materialize:{project_id}:{workflow_id}"
+        key = f"agenta:mount:materialize:{project_id}:{lock_target}"
         token = uuid4().hex
         acquired = False
         try:
@@ -652,8 +714,8 @@ class MountsService:
         project_id: UUID,
         user_id: UUID,
         workflow_id: UUID,
-        directories: List[str],
-        files: List[MountFileSeed],
+        directories: list[str],
+        files: list[MountFileSeed],
     ) -> MaterializeEntriesResult:
         """Create declared agent files once without replacing any existing path.
 
@@ -697,9 +759,13 @@ class MountsService:
         if self.mounts_store is None:
             raise MountStorageUnavailable()
 
+        lock_target = await self._resolve_agent_mount_lock_target(
+            project_id=project_id,
+            artifact_id=str(workflow_id),
+        )
         async with self._materialize_lock(
             project_id=project_id,
-            workflow_id=workflow_id,
+            lock_target=lock_target,
         ):
             mount = await self.get_or_create_agent_mount(
                 project_id=project_id,
@@ -725,8 +791,8 @@ class MountsService:
                     or any(key.startswith(prefix) for key in existing)
                 )
 
-            created: List[str] = []
-            preserved: List[str] = []
+            created: list[str] = []
+            preserved: list[str] = []
             for path in normalized_directories:
                 display = path + "/"
                 if path_exists(path):
@@ -868,9 +934,8 @@ class MountsService:
         self,
         *,
         project_id: UUID,
-        #
         mount_id: UUID,
-    ) -> Optional[Mount]:
+    ) -> Mount | None:
         mount = await self.mounts_dao.fetch_mount(
             project_id=project_id,
             mount_id=mount_id,
@@ -883,9 +948,8 @@ class MountsService:
         self,
         *,
         project_id: UUID,
-        #
         mount_id: UUID,
-    ) -> Optional[MountScope]:
+    ) -> MountScope | None:
         """The session and agent the mount belongs to, for the sharing check of a route
         that names a mount by id. Both are set at creation and never change, so the
         `mount_scope` cache needs no invalidation; a deleted mount is answered by the
@@ -922,23 +986,42 @@ class MountsService:
         project_id: UUID,
         artifact_id: str,
         name: str = "default",
-    ) -> Optional[Mount]:
-        """Fetch the active artifact mount keyed by name without creating it."""
-        slug = mint_agent_slug(artifact_id=artifact_id, name=name)
-        mount = await self.mounts_dao.fetch_mount_by_slug(
+    ) -> Mount | None:
+        """Fetch the active artifact (or shared project) mount keyed by name without creating it."""
+        canonical_artifact_id = mint_agent_id(artifact_id=artifact_id)
+        slug_name = slugify_mount_name(name)
+        workflow = None
+        if self.workflows_service is not None:
+            try:
+                workflow = await self._verify_agent_artifact(
+                    project_id=project_id,
+                    artifact_id=canonical_artifact_id,
+                )
+            except MountArtifactNotFound:
+                return None
+
+        if await self._uses_shared_project_mount(
             project_id=project_id,
-            slug=slug,
+            workflow=workflow,
+            slug_name=slug_name,
+        ):
+            return await self.mounts_dao.fetch_mount_by_slug(
+                project_id=project_id,
+                slug=mint_project_mount_slug(name=slug_name),
+            )
+
+        return await self.mounts_dao.fetch_mount_by_slug(
+            project_id=project_id,
+            slug=mint_agent_slug(artifact_id=canonical_artifact_id, name=slug_name),
         )
-        return mount
 
     async def edit_mount(
         self,
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         mount_edit: MountEdit,
-    ) -> Optional[Mount]:
+    ) -> Mount | None:
         await self._resolve_mount(
             project_id=project_id,
             mount_id=mount_edit.id,
@@ -955,9 +1038,8 @@ class MountsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         mount_id: UUID,
-    ) -> Optional[Mount]:
+    ) -> Mount | None:
         await self._resolve_mount(
             project_id=project_id,
             mount_id=mount_id,
@@ -973,9 +1055,8 @@ class MountsService:
         *,
         project_id: UUID,
         user_id: UUID,
-        #
         mount_id: UUID,
-    ) -> Optional[Mount]:
+    ) -> Mount | None:
         await self._resolve_mount(
             project_id=project_id,
             mount_id=mount_id,
@@ -990,11 +1071,9 @@ class MountsService:
         self,
         *,
         project_id: UUID,
-        #
-        mount_query: Optional[MountQuery] = None,
-        #
-        windowing: Optional[Windowing] = None,
-    ) -> List[Mount]:
+        mount_query: MountQuery | None = None,
+        windowing: Windowing | None = None,
+    ) -> list[Mount]:
         mounts = await self.mounts_dao.query_mounts(
             project_id=project_id,
             mount_query=mount_query,
@@ -1008,7 +1087,7 @@ class MountsService:
         *,
         project_id: UUID,
         session_id: str,
-    ) -> List[Mount]:
+    ) -> list[Mount]:
         """Hard-delete every mount bound to a session, tearing down each mount's
         object-store prefix. Explicit + session-aware (S7/F1, WP5): mounts are
         semi-independent (optional `session_id`, can outlive a session), so this
@@ -1032,14 +1111,14 @@ class MountsService:
         project_id: UUID,
         user_id: UUID,
         session_id: str,
-    ) -> List[Mount]:
+    ) -> list[Mount]:
         """Soft-archive every mount bound to a session (reversible; folders
         untouched). Session archive fan-out (S7/F2, WP5)."""
         mounts = await self.mounts_dao.query_mounts(
             project_id=project_id,
             mount_query=MountQuery(session_id=session_id, include_archived=False),
         )
-        archived: List[Mount] = []
+        archived: list[Mount] = []
         for mount in mounts:
             result = await self.mounts_dao.archive_mount(
                 project_id=project_id,
@@ -1056,13 +1135,13 @@ class MountsService:
         project_id: UUID,
         user_id: UUID,
         session_id: str,
-    ) -> List[Mount]:
+    ) -> list[Mount]:
         """Reverse of `archive_session_mounts`."""
         mounts = await self.mounts_dao.query_mounts(
             project_id=project_id,
             mount_query=MountQuery(session_id=session_id, include_archived=True),
         )
-        unarchived: List[Mount] = []
+        unarchived: list[Mount] = []
         for mount in mounts:
             if mount.deleted_at is None:
                 continue
@@ -1139,8 +1218,8 @@ class MountsService:
     async def _load_gitignore_specs(
         self,
         *,
-        gitignore_keys: List[Tuple[str, str]],
-    ) -> List[Tuple[str, "pathspec.PathSpec"]]:
+        gitignore_keys: list[tuple[str, str]],
+    ) -> list[tuple[str, "pathspec.PathSpec"]]:
         """Read `.gitignore` files (given as `(dir_rel, object_key)`) into per-directory pathspecs.
 
         Processed SHALLOW→DEEP, skipping any `.gitignore` that lives inside a directory already
@@ -1151,7 +1230,7 @@ class MountsService:
         ordered = sorted(
             gitignore_keys, key=lambda dk: dk[0].count("/") if dk[0] else -1
         )
-        specs: List[Tuple[str, "pathspec.PathSpec"]] = []
+        specs: list[tuple[str, pathspec.PathSpec]] = []
         for dir_rel, key in ordered:
             if len(specs) >= _MAX_GITIGNORE_FILES:
                 break
@@ -1171,9 +1250,9 @@ class MountsService:
 
     async def _read_gitignore_specs(
         self,
-        reads: List[Tuple[str, str]],
-        existing_specs: List[Tuple[str, "pathspec.PathSpec"]],
-    ) -> List[Tuple[str, "pathspec.PathSpec"]]:
+        reads: list[tuple[str, str]],
+        existing_specs: list[tuple[str, "pathspec.PathSpec"]],
+    ) -> list[tuple[str, "pathspec.PathSpec"]]:
         """Read a batch of `.gitignore` objects (as `(dir_rel, key)`) CONCURRENTLY into pathspecs,
         skipping any that live inside an already-ignored/plumbing directory. Bad ones are dropped —
         a malformed `.gitignore` must never fail the listing."""
@@ -1203,8 +1282,8 @@ class MountsService:
         *,
         base_prefix: str,
         mount_base: str,
-        cap: Optional[int] = None,
-    ) -> Tuple[List[StoreObject], List[Tuple[str, "pathspec.PathSpec"]], bool]:
+        cap: int | None = None,
+    ) -> tuple[list[StoreObject], list[tuple[str, "pathspec.PathSpec"]], bool]:
         """Enumerate a mount's FILES by descending the tree LEVEL BY LEVEL, skipping every directory
         the curated view discards — `.git`, gitignored, runner-internal (`agents/`) and hidden
         (dot-prefixed) — at the store layer, so a dependency dump (`node_modules`, tens of thousands
@@ -1226,8 +1305,8 @@ class MountsService:
         """
         bucket = self._bucket()
         semaphore = asyncio.Semaphore(_LIST_CONCURRENCY)
-        specs: List[Tuple[str, "pathspec.PathSpec"]] = []
-        kept: List[StoreObject] = []
+        specs: list[tuple[str, pathspec.PathSpec]] = []
+        kept: list[StoreObject] = []
 
         async def _shallow(prefix: str):
             async with semaphore:
@@ -1244,15 +1323,11 @@ class MountsService:
         frontier = [base_prefix]
         while frontier:
             listings = await asyncio.gather(*(_shallow(p) for p in frontier))
-            gitignore_reads: List[Tuple[str, str]] = []
-            subdir_prefixes: List[str] = []
+            gitignore_reads: list[tuple[str, str]] = []
+            subdir_prefixes: list[str] = []
             for level_files, level_subdirs in listings:
                 for obj in level_files:
-                    rel = (
-                        obj.key[len(mount_base) :]
-                        if obj.key.startswith(mount_base)
-                        else obj.key
-                    )
+                    rel = obj.key.removeprefix(mount_base)
                     # Read BEFORE the prune below: `.gitignore` is itself a hidden file.
                     if rel == ".gitignore" or rel.endswith("/.gitignore"):
                         dir_rel = (
@@ -1286,11 +1361,7 @@ class MountsService:
                     sub_prefix in visited
                 ):  # already walked (or a self-marker) — never re-list
                     continue
-                dir_rel = (
-                    sub_prefix[len(mount_base) :]
-                    if sub_prefix.startswith(mount_base)
-                    else sub_prefix
-                ).rstrip("/")
+                dir_rel = (sub_prefix.removeprefix(mount_base)).rstrip("/")
                 if not dir_rel:
                     continue
                 # Every directory whose files the curated view would discard anyway. Pruning them
@@ -1313,10 +1384,10 @@ class MountsService:
         *,
         project_id: UUID,
         mount_id: UUID,
-        path: Optional[str] = None,
-        order: Optional[str] = None,
-        limit: Optional[int] = None,
-        depth: Optional[int] = None,
+        path: str | None = None,
+        order: str | None = None,
+        limit: int | None = None,
+        depth: int | None = None,
         with_counts: bool = False,
         git_aware: bool = False,
         include_gitignored: bool = False,
@@ -1373,7 +1444,7 @@ class MountsService:
             # `include_gitignored` keeps `.gitignore`-matched files (the user opted to see them) — so
             # there's nothing to prune with, and we skip the ancestor-`.gitignore` reads entirely.
             # `.git` plumbing and runner internals stay hidden regardless.
-            specs: List[Tuple[str, "pathspec.PathSpec"]] = []
+            specs: list[tuple[str, pathspec.PathSpec]] = []
             if git_aware and not include_gitignored:
                 path_rel = list_prefix[len(mount_base) :].rstrip("/")
                 gi_dirs = [""]
@@ -1400,27 +1471,19 @@ class MountsService:
             level_files, level_subdirs = await self.mounts_store.list_objects_shallow(
                 bucket=bucket, prefix=list_prefix
             )
-            shallow: List[MountFile] = []
+            shallow: list[MountFile] = []
             seen: set[str] = set()
             for obj in level_files:
-                rel = (
-                    obj.key[len(mount_base) :]
-                    if obj.key.startswith(mount_base)
-                    else obj.key
-                )
+                rel = obj.key.removeprefix(mount_base)
                 if not rel or not _keep(rel, False):
                     continue
                 seen.add(rel)
                 shallow.append(
                     MountFile(path=rel, size=obj.size, mtime=obj.mtime, etag=obj.etag)
                 )
-            subdir_rels: List[str] = []
+            subdir_rels: list[str] = []
             for sub_key in level_subdirs:
-                rel = (
-                    sub_key[len(mount_base) :]
-                    if sub_key.startswith(mount_base)
-                    else sub_key
-                ).rstrip("/")
+                rel = (sub_key.removeprefix(mount_base)).rstrip("/")
                 # The store surfaces the prefix's OWN empty-folder marker as a subdir — that strips to
                 # "" and is dropped, so the listing never contains the folder it's listing.
                 if not rel or rel in seen or not _keep(rel, True):
@@ -1432,7 +1495,7 @@ class MountsService:
             if with_counts and subdir_rels:
                 semaphore = asyncio.Semaphore(_LIST_CONCURRENCY)
 
-                async def _count_children(sub_rel: str) -> Tuple[str, int]:
+                async def _count_children(sub_rel: str) -> tuple[str, int]:
                     async with semaphore:
                         c_files, c_subs = await self.mounts_store.list_objects_shallow(
                             bucket=bucket, prefix=f"{mount_base}{sub_rel}/"
@@ -1440,18 +1503,12 @@ class MountsService:
                     child_seen: set[str] = set()
                     n = 0
                     for o in c_files:
-                        r = (
-                            o.key[len(mount_base) :]
-                            if o.key.startswith(mount_base)
-                            else o.key
-                        )
+                        r = o.key.removeprefix(mount_base)
                         if r and r != sub_rel and _keep(r, False):
                             child_seen.add(r)
                             n += 1
                     for s in c_subs:
-                        r = (
-                            s[len(mount_base) :] if s.startswith(mount_base) else s
-                        ).rstrip("/")
+                        r = (s.removeprefix(mount_base)).rstrip("/")
                         if (
                             r
                             and r != sub_rel
@@ -1495,9 +1552,9 @@ class MountsService:
                 # inflate `total` into a false "N+" (they are assumed sparse; a marker-only tree is
                 # the one case still paged to exhaustion).
                 store_files = []
-                specs: List[Tuple[str, "pathspec.PathSpec"]] = []
+                specs: list[tuple[str, pathspec.PathSpec]] = []
                 truncated = False
-                start_after: Optional[str] = None
+                start_after: str | None = None
                 while len(store_files) <= cap:
                     objs, has_more = await self.mounts_store.list_objects_page(
                         bucket=self._bucket(),
@@ -1520,15 +1577,11 @@ class MountsService:
                     bucket=self._bucket(), prefix=list_prefix
                 )
                 store_files = [o for o in objects if not o.key.endswith("/")]
-                specs: List[Tuple[str, "pathspec.PathSpec"]] = []
+                specs: list[tuple[str, pathspec.PathSpec]] = []
                 truncated = False
             files = [
                 MountFile(
-                    path=(
-                        o.key[len(mount_base) :]
-                        if o.key.startswith(mount_base)
-                        else o.key
-                    ),
+                    path=(o.key.removeprefix(mount_base)),
                     size=o.size,
                     mtime=o.mtime,
                     etag=o.etag,
@@ -1578,12 +1631,12 @@ class MountsService:
         objects = await self.mounts_store.list_objects_v2(
             bucket=self._bucket(), prefix=list_prefix
         )
-        browse_files: List[MountFile] = []
+        browse_files: list[MountFile] = []
         folders: set[str] = set()
-        gitignore_keys: List[Tuple[str, str]] = []
+        gitignore_keys: list[tuple[str, str]] = []
         for obj in objects:
             key = obj.key
-            rel = key[len(mount_base) :] if key.startswith(mount_base) else key
+            rel = key.removeprefix(mount_base)
             # Hide bare trailing-slash marker objects (empty-folder markers).
             if key.endswith("/"):
                 folder_rel = rel.rstrip("/")
@@ -1654,8 +1707,8 @@ class MountsService:
         self,
         *,
         project_id: UUID,
-        mounts: List[MountArchiveSource],
-    ) -> List[Tuple[str, str, int, Optional[int]]]:
+        mounts: list[MountArchiveSource],
+    ) -> list[tuple[str, str, int, int | None]]:
         """Build the ordered archive work list for the given mounts.
 
         Each mount is a ``(mount_id, zip_prefix, source_path)``:
@@ -1670,7 +1723,7 @@ class MountsService:
         """
         bucket = self._bucket()
 
-        work: List[Tuple[str, str, int, Optional[int]]] = []
+        work: list[tuple[str, str, int, int | None]] = []
         for source in mounts:
             if source.archive_prefix:
                 validate_file_path(source.archive_prefix)
@@ -1692,11 +1745,7 @@ class MountsService:
             for obj in objects:
                 if obj.key.endswith("/"):
                     continue
-                rel = (
-                    obj.key[len(mount_base) :]
-                    if obj.key.startswith(mount_base)
-                    else obj.key
-                )
+                rel = obj.key.removeprefix(mount_base)
                 # The runner's `agent-files` link, degraded by geesefs into an object in the cwd
                 # store. A runner artifact, not user content (the runner unlinks anything else at
                 # that path), and the drive hides it — so it has no place in the zip either.
@@ -1720,9 +1769,9 @@ class MountsService:
     async def iter_archive_members(
         self,
         *,
-        work: List[Tuple[str, str, int, Optional[int]]],
+        work: list[tuple[str, str, int, int | None]],
         concurrency: int = _ARCHIVE_READ_CONCURRENCY,
-    ) -> AsyncIterator[Tuple[str, int, Optional[int], bytes]]:
+    ) -> AsyncIterator[tuple[str, int, int | None, bytes]]:
         """Yield ``(zip_path, size, mtime, raw_bytes)`` with bounded ordered prefetch."""
         bucket = self._bucket()
 
@@ -1782,7 +1831,7 @@ class MountsService:
         mount_id: UUID,
         path: str,
         content: bytes,
-        if_match: Optional[str] = None,
+        if_match: str | None = None,
         if_none_match_any: bool = False,
     ) -> MountFileWritten:
         """Write `content` to `path`. `if_match` writes only over the given etag,
@@ -1831,7 +1880,7 @@ class MountsService:
         project_id: UUID,
         mount_id: UUID,
         path: str,
-        if_match: Optional[str] = None,
+        if_match: str | None = None,
     ) -> MountFileDeleted:
         """Delete the file at `path`, or a folder and everything under it. With `if_match` only
         the exact file object is deleted, and only while its etag still equals `if_match`;
