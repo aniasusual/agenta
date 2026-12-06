@@ -628,7 +628,6 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
             {
               binding: { kind: "environment", name: "CRBN_WORKSPACE_BRIDGE" },
               value: "{broken-json",
-              usage: "opaque_http",
             },
           ],
         })
