@@ -2,7 +2,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { buildPiExtensionEnv } from "../../src/engines/sandbox_agent/pi-assets.ts";
+import agentaExtension from "../../src/extensions/agenta.ts";
 import {
   adaptPlatformInstructionsForCrbnWorkspace,
   CRBN_WORKSPACE_BRIDGE_ENV,
@@ -283,7 +285,6 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
     const opsSpecs = getWorkspaceToolSpecsForRole("ops").map((s) => s.name);
     expect(opsSpecs).toContain("blackboard");
     expect(opsSpecs).toContain("crbn_engineering");
-    expect(opsSpecs).toContain("crbn_release");
     expect(opsSpecs).toContain("crbn_research");
     expect(opsSpecs).not.toContain("crbn_demo");
     expect(opsSpecs).not.toContain("crbn_media");
@@ -634,6 +635,173 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
       ).toThrow(/Invalid JSON in CRBN_WORKSPACE_BRIDGE/);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("respects per-agent CRBN_AGENT_IDENTITY tools override and enforces Allow reads, Ask, and Deny permission policies on domain tools", async () => {
+    const customAgentReq: AgentRunRequest = {
+      harness: "pi_core",
+      agentsMd:
+        '# Reddit Specialist\n<!-- CRBN_AGENT_IDENTITY: {"project":"chair-pulse","role":"reddit-scout","workflowId":"wf-custom","name":"Reddit Scout","tools":["blackboard","crbn_research","crbn_leads"]} -->\n',
+      model: "openai/gpt-5.5",
+      permissions: { default: "allow_reads" },
+      connection: { mode: "agenta", slug: "crbn-model-gateway-xyz" },
+      modelConnection: {
+        provider: "openai",
+        deployment: "custom",
+        credentialMode: "env",
+        endpoint: { baseUrl: "http://host.docker.internal:8000/api/llm-proxy/p/chair-pulse/v1" },
+        credentials: [
+          {
+            binding: { kind: "environment", name: "OPENAI_API_KEY" },
+            value: "crbnlocal_secret_token_value",
+            usage: "opaque_http",
+          },
+        ],
+      },
+    };
+
+    const bridgeCfg = resolveCrbnWorkspaceBridgeFromRequest(customAgentReq);
+    expect(bridgeCfg?.allowedTools).toEqual(["blackboard", "crbn_research", "crbn_leads"]);
+    expect(bridgeCfg?.permissionDefault).toBe("allow_reads");
+
+    // Custom agent gets core file tools + strictly its toggled domain tools (plus blackboard)
+    const specs = getWorkspaceToolSpecsForRole(bridgeCfg?.agentId, bridgeCfg?.allowedTools);
+    const specNames = specs.map((s) => s.name);
+    expect(specNames).toContain("blackboard");
+    expect(specNames).toContain("crbn_research");
+    expect(specNames).toContain("crbn_leads");
+    expect(specNames).not.toContain("crbn_demo");
+    expect(specNames).not.toContain("crbn_engineering");
+    const origFetch = globalThis.fetch;
+    try {
+      let remoteCalls = 0;
+      globalThis.fetch = (async () => {
+        remoteCalls++;
+        return new Response(
+          JSON.stringify({ ok: true, content: [{ type: "text", text: '{"status":"ok"}' }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }) as typeof fetch;
+
+      interface RegisteredTestTool {
+        name: string;
+        execute: (
+          toolCallId: string,
+          params: unknown
+        ) => Promise<{
+          isError?: boolean;
+          content: Array<{ type: string; text?: string }>;
+        }>;
+      }
+      const makeMockPi = (target: Map<string, RegisteredTestTool>): ExtensionAPI => {
+        // Minimal ExtensionAPI harness needed to capture registered tool definitions in unit tests
+        return {
+          registerTool: (def: RegisteredTestTool) => {
+            target.set(def.name, def);
+          },
+        } as unknown as ExtensionAPI;
+      };
+
+      // 1. Under `allow_reads`, read-only calls succeed while mutating calls are blocked before RPC
+      const readOnlyReg = new Map<string, RegisteredTestTool>();
+      registerCrbnWorkspaceTools(
+        makeMockPi(readOnlyReg),
+        { ...bridgeCfg!, token: "tok" },
+        {},
+        () => {}
+      );
+      const okBriefing = await readOnlyReg
+        .get("blackboard")!
+        .execute("call-ro-1", { action: "events", limit: 5 });
+      expect(okBriefing.isError).toBeFalsy();
+      expect(remoteCalls).toBe(1);
+
+      const blockedCreate = await readOnlyReg
+        .get("blackboard")!
+        .execute("call-ro-2", { action: "task_create", title: "Should be blocked" });
+      expect(blockedCreate.isError).toBe(true);
+      expect(blockedCreate.content[0]?.text).toContain("Allow reads");
+      expect(remoteCalls).toBe(1); // Never hit network!
+
+      // 2. Under `deny`, even read-only domain calls are blocked immediately
+      const denyReg = new Map<string, RegisteredTestTool>();
+      registerCrbnWorkspaceTools(
+        makeMockPi(denyReg),
+        { ...bridgeCfg!, token: "tok", permissionDefault: "deny" },
+        {},
+        () => {}
+      );
+      const deniedSummary = await denyReg
+        .get("crbn_leads")!
+        .execute("call-deny-1", { action: "list" });
+      expect(deniedSummary.isError).toBe(true);
+      expect(deniedSummary.content[0]?.text).toContain("Deny");
+      expect(remoteCalls).toBe(1);
+
+      // 3. Under `ask`, read-only calls pass freely while mutating calls invoke gateMutatingTool
+      let gatePrompts = 0;
+      const askReg = new Map<string, RegisteredTestTool>();
+      registerCrbnWorkspaceTools(
+        makeMockPi(askReg),
+        { ...bridgeCfg!, token: "tok", permissionDefault: "ask" },
+        {},
+        () => {},
+        async () => {
+          gatePrompts++;
+          return { allowed: false, reason: "Declined by Founder in chat" };
+        }
+      );
+      await askReg.get("crbn_leads")!.execute("call-ask-1", { action: "list" });
+      expect(gatePrompts).toBe(0);
+      expect(remoteCalls).toBe(2);
+
+      const refusedMutate = await askReg
+        .get("blackboard")!
+        .execute("call-ask-2", { action: "approval_request", actionType: "refund" });
+      expect(gatePrompts).toBe(1);
+      expect(refusedMutate.isError).toBe(true);
+      expect(refusedMutate.content[0]?.text).toContain("Declined by Founder");
+      expect(remoteCalls).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("loads the full Agenta Pi ExtensionFactory cleanly when CRBN_WORKSPACE_BRIDGE_ENV and builtin gating are active", () => {
+    const prevBridge = process.env[CRBN_WORKSPACE_BRIDGE_ENV];
+    const prevAct = process.env.AGENTA_AGENT_BUILTIN_ACTIVATION;
+    const prevGate = process.env.AGENTA_AGENT_BUILTIN_GATING;
+    try {
+      process.env[CRBN_WORKSPACE_BRIDGE_ENV] = JSON.stringify({
+        url: "http://host.docker.internal:8000/workspace-tool",
+        project: "dentflow-live-test",
+        agentId: "ops",
+        token: "test-tok",
+        allowedTools: ["blackboard", "crbn_research", "crbn_engineering"],
+      });
+      process.env.AGENTA_AGENT_BUILTIN_ACTIVATION = "1";
+      process.env.AGENTA_AGENT_BUILTIN_GATING = "1";
+
+      const registeredTools: string[] = [];
+      const mockPi = {
+        registerTool: (def: { name: string }) => {
+          registeredTools.push(def.name);
+        },
+        on: () => {},
+        registerProvider: () => {},
+      } as unknown as ExtensionAPI;
+
+      expect(() => agentaExtension(mockPi)).not.toThrow();
+      expect(registeredTools).toContain("blackboard");
+      expect(registeredTools).toContain("crbn_research");
+    } finally {
+      if (prevBridge === undefined) delete process.env[CRBN_WORKSPACE_BRIDGE_ENV];
+      else process.env[CRBN_WORKSPACE_BRIDGE_ENV] = prevBridge;
+      if (prevAct === undefined) delete process.env.AGENTA_AGENT_BUILTIN_ACTIVATION;
+      else process.env.AGENTA_AGENT_BUILTIN_ACTIVATION = prevAct;
+      if (prevGate === undefined) delete process.env.AGENTA_AGENT_BUILTIN_GATING;
+      else process.env.AGENTA_AGENT_BUILTIN_GATING = prevGate;
     }
   });
 });

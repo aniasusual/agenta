@@ -10,6 +10,7 @@ export interface CrbnAgentIdentity {
   role?: string;
   workflowId?: string;
   name?: string;
+  tools?: string[];
 }
 
 export interface CrbnWorkspaceBridgeConfig {
@@ -19,6 +20,8 @@ export interface CrbnWorkspaceBridgeConfig {
   token?: string;
   tokenEnv?: string;
   jobPollWaitMs?: number;
+  allowedTools?: string[];
+  permissionDefault?: string;
 }
 
 const IDENTITY_COMMENT_RE = /<!--\s*CRBN_AGENT_IDENTITY:\s*(\{[\s\S]*?\})\s*-->/;
@@ -39,11 +42,17 @@ export function parseCrbnAgentIdentity(agentsMd?: string): CrbnAgentIdentity | u
   try {
     const parsed = JSON.parse(match[1]) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") return undefined;
+    const rawTools = Array.isArray(parsed.tools)
+      ? parsed.tools
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim())
+      : undefined;
     return {
       project: typeof parsed.project === "string" ? parsed.project.trim() : undefined,
       role: typeof parsed.role === "string" ? parsed.role.trim() : undefined,
       workflowId: typeof parsed.workflowId === "string" ? parsed.workflowId.trim() : undefined,
       name: typeof parsed.name === "string" ? parsed.name.trim() : undefined,
+      ...(rawTools ? { tools: rawTools } : {}),
     };
   } catch {
     return undefined;
@@ -73,7 +82,10 @@ export function resolveCrbnWorkspaceBridgeFromRequest(
   request: AgentRunRequest
 ): CrbnWorkspaceBridgeConfig | undefined {
   const identity = parseCrbnAgentIdentity(request.agentsMd);
-
+  const rawPermDefault =
+    typeof request.permissions?.default === "string"
+      ? request.permissions.default.trim().toLowerCase()
+      : undefined;
   // 1. Check explicit sandbox credential binding `CRBN_WORKSPACE_BRIDGE`
   const explicitBinding = (request.sandboxCredentials ?? []).find(
     (c) => c?.binding?.kind === "environment" && c.binding.name === "CRBN_WORKSPACE_BRIDGE"
@@ -104,11 +116,18 @@ export function resolveCrbnWorkspaceBridgeFromRequest(
         "Incomplete CRBN_WORKSPACE_BRIDGE credential: 'url', 'project', and 'token' are required."
       );
     }
+    const explicitTools = Array.isArray(parsed?.allowedTools)
+      ? parsed.allowedTools
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim())
+      : identity?.tools;
     return {
       url: toWorkspaceToolEndpoint(url),
       project,
       agentId,
       token,
+      ...(explicitTools ? { allowedTools: explicitTools } : {}),
+      ...(rawPermDefault ? { permissionDefault: rawPermDefault } : {}),
     };
   }
 
@@ -123,6 +142,8 @@ export function resolveCrbnWorkspaceBridgeFromRequest(
       project: identity.project,
       agentId: identity.role || "ops",
       token: operatorToken,
+      ...(identity.tools ? { allowedTools: identity.tools } : {}),
+      ...(rawPermDefault ? { permissionDefault: rawPermDefault } : {}),
     };
   }
 
@@ -144,6 +165,8 @@ export function resolveCrbnWorkspaceBridgeFromRequest(
     project: identity.project,
     agentId: identity.role || "ops",
     tokenEnv: "OPENAI_API_KEY",
+    ...(identity.tools ? { allowedTools: identity.tools } : {}),
+    ...(rawPermDefault ? { permissionDefault: rawPermDefault } : {}),
   };
 }
 
@@ -222,6 +245,15 @@ export function decodeCrbnWorkspaceBridgeConfig(
     const token = typeof parsed.token === "string" ? parsed.token.trim() : undefined;
     const tokenEnv = typeof parsed.tokenEnv === "string" ? parsed.tokenEnv.trim() : undefined;
     if (!url || !project || (!token && !tokenEnv)) return undefined;
+    const allowedTools = Array.isArray(parsed.allowedTools)
+      ? parsed.allowedTools
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim())
+      : undefined;
+    const permissionDefault =
+      typeof parsed.permissionDefault === "string" && parsed.permissionDefault.trim()
+        ? parsed.permissionDefault.trim().toLowerCase()
+        : undefined;
     return {
       url,
       project,
@@ -231,6 +263,8 @@ export function decodeCrbnWorkspaceBridgeConfig(
       ...(typeof parsed.jobPollWaitMs === "number" && parsed.jobPollWaitMs > 0
         ? { jobPollWaitMs: Math.floor(parsed.jobPollWaitMs) }
         : {}),
+      ...(allowedTools ? { allowedTools } : {}),
+      ...(permissionDefault ? { permissionDefault } : {}),
     };
   } catch {
     return undefined;
@@ -374,10 +408,9 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
   {
     name: "blackboard",
     description:
-      "Interact with the company Blackboard: read situational briefing/agents, manage Kanban tasks, publish deliverables/artifacts, queue founder approvals, and emit company events.",
-    snippet: "Manage Blackboard tasks, artifacts, approvals & events",
+      "Interact with the company Blackboard: read situational briefing/agents/events/readiness, manage Kanban tasks & checkouts, publish deliverables/artifacts, queue founder approvals, and emit company events.",
+    snippet: "Manage Blackboard tasks, checkouts, artifacts, approvals, readiness & events",
     guidelines: [
-      "Prefer this structured blackboard tool over shell-escaping JSON into .tools/bin/blackboard.",
       "Canonical artifact types are bug_reproduction, live_url, launch_kit, research, git_milestone, generic (any custom kind is stored as generic with data.artifact_kind).",
     ],
     parameters: {
@@ -391,11 +424,15 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
             "tasks",
             "task_create",
             "task_update",
+            "task_checkout",
+            "task_release",
             "artifacts",
             "artifact_create",
             "approvals",
             "approval_request",
+            "events",
             "event_emit",
+            "readiness",
           ],
           description: "Blackboard operation to execute",
         },
@@ -411,7 +448,19 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
           enum: ["backlog", "in_progress", "review", "done", "blocked", "pending", "approved", "rejected"],
           description: "Task or filter status",
         },
-        taskId: { type: "string", description: "Target task UUID (for task_update, artifact_create, approval_request)" },
+        taskId: {
+          type: "string",
+          description:
+            "Target task UUID (for task_update, task_checkout, task_release, artifact_create, approval_request)",
+        },
+        runId: {
+          type: "string",
+          description: "Execution run identifier (for task_checkout / task_release)",
+        },
+        ttlMs: {
+          type: "number",
+          description: "Optional checkout lease TTL in milliseconds (for task_checkout)",
+        },
         assignee: { type: "string", description: "Agent role, initials, or workflow UUID" },
         dependencies: {
           type: "array",
@@ -433,7 +482,8 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
           type: "string",
           description: "Red-gate approval action type (publish_post, send_campaign, launch_ad_campaign, send_proposal, publish_release, refund)",
         },
-        topic: { type: "string", description: "Event topic (for event_emit)" },
+        topic: { type: "string", description: "Event topic filter (for events) or topic to emit (for event_emit)" },
+        limit: { type: "number", description: "Max recent events to return (for events)" },
         hopCount: { type: "number", description: "Optional event hop count (for event_emit)" },
         correlationId: { type: "string", description: "Optional event correlation ID (for event_emit)" },
         payload: {
@@ -450,9 +500,7 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
     description:
       "Inspect the live application DOM, capture Retina screenshots, or record interactive 16:9 / 9:16 product walkthrough .mp4 videos.",
     snippet: "Inspect live UI, capture screenshots & record demo videos",
-    guidelines: [
-      "Prefer this structured crbn_demo tool over shell-invoking .tools/bin/crbn-demo.",
-    ],
+    guidelines: [],
     parameters: {
       type: "object",
       properties: {
@@ -491,7 +539,6 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
       "Produce branded cards, 4:5 PNG/PDF carousels, TTS voiceover, instrumental music, AI B-roll clips, background stills, or multi-scene story videos.",
     snippet: "Render branded cards, carousels, audio & story videos",
     guidelines: [
-      "Prefer this structured crbn_media tool over shell-invoking .tools/bin/crbn-media.",
       "Never ask AI image/video models to draw product UI, screens, logos, or text.",
     ],
     parameters: {
@@ -523,7 +570,7 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
   {
     name: "crbn_research",
     description:
-      "Run deterministic 21-channel competitor marketing teardowns (GTM pixels, sitemaps, Wayback, Apple EU Ads, Meta/Google/LinkedIn ads, social, Reddit), diff runs over time, inspect [E#] evidence, or run community/SERP/SEO research.",
+      "Run deterministic 21-channel competitor marketing teardowns (GTM pixels, sitemaps, Wayback, Apple EU Ads, Meta/Google/LinkedIn ads, social, Reddit), diff runs over time, inspect [E#] evidence, or run Reddit/HN/YouTube/ProductHunt/SERP research.",
     snippet: "Competitor marketing teardowns, diffs, ad libraries & cited research",
     guidelines: [
       "For competitor research, call source='teardown' with url='<domain>', then cite returned [E#] IDs and call source='evidence' or source='content' for details.",
@@ -544,7 +591,6 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
             "producthunt",
             "ad_library",
             "serp",
-            "seo_audit",
           ],
           description: "Research mode or channel",
         },
@@ -590,7 +636,7 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
   {
     name: "crbn_leads",
     description:
-      "Discover, enrich, list, upsert, and sync deduplicated ICP prospect accounts in the company CRM.",
+      "Discover, enrich, list, upsert, and suppress deduplicated ICP prospect accounts in the Sales Pipeline.",
     snippet: "Manage deduplicated ICP leads & enrichment",
     guidelines: [],
     parameters: {
@@ -598,7 +644,7 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
       properties: {
         action: {
           type: "string",
-          enum: ["list", "discover", "enrich", "upsert", "suppress", "sync_crm", "sync"],
+          enum: ["list", "discover", "enrich", "upsert", "suppress"],
           description: "Leads pipeline operation",
         },
         query: { type: "string", description: "ICP discovery or search query (for discover or list)" },
@@ -612,11 +658,6 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
         stage: { type: "string", description: "Optional stage filter (for list)" },
         minScore: { type: "number", description: "Optional minimum ICP score filter (for list)" },
         limit: { type: "number", description: "Maximum leads to discover (for discover)" },
-        provider: {
-          type: "string",
-          enum: ["hubspot", "attio"],
-          description: "Optional CRM provider target (for sync_crm / sync)",
-        },
         lead: { type: "object", additionalProperties: true, description: "Single lead object (for upsert)" },
         leads: {
           type: "array",
@@ -625,19 +666,6 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
         },
       },
       required: ["action"],
-    },
-  },
-  {
-    name: "crbn_release",
-    description:
-      "Inspect release watermark, local git tags, unreleased git commit log, and connected GitHub releases/PRs.",
-    snippet: "Inspect release watermark & unreleased commits",
-    guidelines: [],
-    parameters: {
-      type: "object",
-      properties: {
-        op: { type: "string", enum: ["context"], description: "Release context query" },
-      },
     },
   },
   {
@@ -682,11 +710,10 @@ const ROLE_ALIASES_MAP: Record<string, string> = {
 };
 
 const ROLE_ALLOWED_DOMAIN_TOOL_NAMES: Record<string, readonly string[]> = {
-  ops: ["blackboard", "crbn_release", "crbn_engineering", "crbn_research"],
+  ops: ["blackboard", "crbn_engineering", "crbn_research"],
   product: ["blackboard", "crbn_engineering", "crbn_research"],
   growth: [
     "blackboard",
-    "crbn_release",
     "crbn_engineering",
     "crbn_demo",
     "crbn_media",
@@ -694,13 +721,76 @@ const ROLE_ALLOWED_DOMAIN_TOOL_NAMES: Record<string, readonly string[]> = {
     "crbn_leads",
   ],
   sales: ["blackboard", "crbn_research", "crbn_leads"],
-  support: ["blackboard", "crbn_engineering"],
+  support: ["blackboard", "crbn_engineering", "crbn_research", "crbn_demo"],
   finance: ["blackboard"],
   qa: ["blackboard", "crbn_engineering", "crbn_demo"],
-  copywriter: ["blackboard"],
+  copywriter: ["blackboard", "crbn_research"],
   creative: ["blackboard", "crbn_demo", "crbn_media"],
-  changelog: ["blackboard", "crbn_release"],
+  changelog: ["blackboard"],
 };
+const DOMAIN_TOOL_NAME_SET = new Set(DOMAIN_TOOL_SPECS.map((s) => s.name));
+
+const READ_ONLY_BLACKBOARD_ACTIONS_BRIDGE: Record<string, true> = {
+  briefing: true,
+  agents: true,
+  tasks: true,
+  task_list: true,
+  artifacts: true,
+  artifact_list: true,
+  approvals: true,
+  approval_list: true,
+  events: true,
+  event_list: true,
+  readiness: true,
+};
+
+const READ_ONLY_RESEARCH_SOURCES_BRIDGE: Record<string, true> = {
+  diff: true,
+  evidence: true,
+  content: true,
+  reddit: true,
+  hn: true,
+  youtube: true,
+  producthunt: true,
+  ad_library: true,
+  "ad-library": true,
+  serp: true,
+};
+
+export function isReadOnlyCrbnDomainToolCall(toolName: string, rawParams: unknown): boolean {
+  const input =
+    rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
+      ? (rawParams as Record<string, unknown>)
+      : {};
+  switch (toolName) {
+    case "blackboard": {
+      const rawAction = typeof input.action === "string" ? input.action : "briefing";
+      const action = rawAction.trim().toLowerCase().replace(/-/g, "_");
+      return Object.hasOwn(READ_ONLY_BLACKBOARD_ACTIONS_BRIDGE, action);
+    }
+    case "crbn_research": {
+      const src = typeof input.source === "string" ? input.source.trim().toLowerCase() : "serp";
+      return Object.hasOwn(READ_ONLY_RESEARCH_SOURCES_BRIDGE, src);
+    }
+    case "crbn_leads": {
+      const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "list";
+      return action === "list";
+    }
+    case "crbn_demo": {
+      const rawOp = typeof input.op === "string" ? input.op.trim().toLowerCase() : "screenshot";
+      const op = rawOp.replace(/_/g, "-");
+      return op === "check-preview" || op === "inspect";
+    }
+    case "crbn_media": {
+      const op = typeof input.op === "string" ? input.op.trim().toLowerCase() : "";
+      return op === "models";
+    }
+    case "crbn_engineering":
+      return false;
+    default:
+      return false;
+  }
+}
 
 function resolveCanonicalBridgeRole(rawRole?: string): string {
   const clean = (rawRole || "").trim().toLowerCase();
@@ -725,7 +815,8 @@ function resolveCanonicalBridgeRole(rawRole?: string): string {
  * Returns the core file/shell tools plus strictly the domain tools permitted for `agentRole` (ISP).
  */
 export function getWorkspaceToolSpecsForRole(
-  agentRole?: string
+  agentRole?: string,
+  allowedToolsOverride?: readonly string[]
 ): readonly WorkspaceToolSpec[] {
   const canonical = resolveCanonicalBridgeRole(agentRole);
   if (
@@ -735,6 +826,16 @@ export function getWorkspaceToolSpecsForRole(
     canonical === "engineering"
   ) {
     return [...WORKSPACE_TOOL_SPECS, ...DOMAIN_TOOL_SPECS];
+  }
+  if (Array.isArray(allowedToolsOverride)) {
+    const explicitSet = new Set<string>(["blackboard"]);
+    for (const raw of allowedToolsOverride) {
+      if (typeof raw === "string" && DOMAIN_TOOL_NAME_SET.has(raw.trim())) {
+        explicitSet.add(raw.trim());
+      }
+    }
+    const scopedSpecs = DOMAIN_TOOL_SPECS.filter((spec) => explicitSet.has(spec.name));
+    return [...WORKSPACE_TOOL_SPECS, ...scopedSpecs];
   }
   const allowedNames = Object.hasOwn(ROLE_ALLOWED_DOMAIN_TOOL_NAMES, canonical)
     ? ROLE_ALLOWED_DOMAIN_TOOL_NAMES[canonical]!
@@ -1029,14 +1130,23 @@ export function tryExecuteLocalSkillSnapshotTool(
   };
 }
 
+export type CrbnMutatingToolGate = (args: {
+  ctx: unknown;
+  toolName: string;
+  toolCallId: string;
+  input: unknown;
+}) => Promise<{ allowed: boolean; reason?: string }>;
+
 export function registerCrbnWorkspaceTools(
   pi: ExtensionAPI,
   config: CrbnWorkspaceBridgeConfig,
   env: Readonly<Record<string, string | undefined>>,
-  log: (msg: string) => void
+  log: (msg: string) => void,
+  gateMutatingTool?: CrbnMutatingToolGate
 ): void {
-  const specs = getWorkspaceToolSpecsForRole(config.agentId);
+  const specs = getWorkspaceToolSpecsForRole(config.agentId, config.allowedTools);
   for (const spec of specs) {
+    const isDomainTool = DOMAIN_TOOL_NAME_SET.has(spec.name);
     pi.registerTool({
       name: spec.name,
       label: spec.name,
@@ -1044,7 +1154,65 @@ export function registerCrbnWorkspaceTools(
       promptSnippet: spec.snippet,
       promptGuidelines: [...spec.guidelines],
       parameters: spec.parameters as never,
-      async execute(toolCallId: string, params: unknown, signal?: AbortSignal) {
+      async execute(
+        toolCallId: string,
+        params: unknown,
+        signal?: AbortSignal,
+        _onUpdate?: unknown,
+        ctx?: unknown
+      ) {
+        if (isDomainTool) {
+          const perm = config.permissionDefault;
+          if (perm === "deny") {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Permission denied: agent permissions policy is set to 'Deny'; '${spec.name}' is blocked.`,
+                },
+              ],
+              details: { toolName: spec.name, blockedByPolicy: "deny" },
+              isError: true,
+            };
+          }
+          if (perm === "allow_reads" && !isReadOnlyCrbnDomainToolCall(spec.name, params)) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Permission denied: agent permissions policy is set to 'Allow reads' (read-only); mutating action on '${spec.name}' is blocked.`,
+                },
+              ],
+              details: { toolName: spec.name, blockedByPolicy: "allow_reads" },
+              isError: true,
+            };
+          }
+          if (
+            perm === "ask" &&
+            gateMutatingTool &&
+            !isReadOnlyCrbnDomainToolCall(spec.name, params)
+          ) {
+            const gateRes = await gateMutatingTool({
+              ctx,
+              toolName: spec.name,
+              toolCallId,
+              input: params,
+            });
+            if (!gateRes.allowed) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: gateRes.reason || `Tool '${spec.name}' was refused at the approval gate.`,
+                  },
+                ],
+                details: { toolName: spec.name, blockedByPolicy: "ask" },
+                isError: true,
+              };
+            }
+          }
+        }
+
         const localSkillResult = tryExecuteLocalSkillSnapshotTool(spec.name, params, env) as
           | ({ content: LocalToolBlock[]; details: Record<string, unknown> } & {
               __delegateRewritePath?: string;
@@ -1054,7 +1222,6 @@ export function registerCrbnWorkspaceTools(
         if (localSkillResult && delegatedRewritePath === undefined) {
           return localSkillResult;
         }
-
         const bearerToken =
           config.token || (config.tokenEnv ? env[config.tokenEnv]?.trim() : "") || "";
         if (!bearerToken) {

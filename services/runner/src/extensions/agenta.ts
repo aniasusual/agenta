@@ -527,7 +527,24 @@ function registerAgentaExtension(
   }
 
   if (crbnWorkspaceBridge) {
-    registerCrbnWorkspaceTools(pi, crbnWorkspaceBridge, env, log);
+    registerCrbnWorkspaceTools(
+      pi,
+      crbnWorkspaceBridge,
+      env,
+      log,
+      hasBuiltinGating
+        ? async ({ ctx, toolName, toolCallId, input }) => {
+            const { allowed, reason } = await piDialogAllows(
+              ctx as ExtensionContext | undefined,
+              "pi-custom-tool",
+              toolName,
+              toolCallId,
+              input,
+            );
+            return { allowed, reason: reason ?? refusedAtGateText(toolName) };
+          }
+        : undefined,
+    );
   }
   if (hasTools) registerTools(pi, env);
   if (gatewayMcpServers) {
