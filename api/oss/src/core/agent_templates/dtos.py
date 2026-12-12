@@ -264,6 +264,16 @@ class TemplateLoadCommand(BaseModel):
     workflow_description: str | None = Field(default=None, max_length=2000)
     workspace_files: dict[str, str] = Field(default_factory=dict)
     request_key: str
+    # Create the agent and its files only; the caller sends `first_message` itself.
+    create_only: bool = False
+
+
+class TemplateFirstMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # The composed setup message, and the text the person sees in its place.
+    content: str
+    display_content: str
 
 class TemplateLoadResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -272,10 +282,15 @@ class TemplateLoadResult(BaseModel):
     workflow_slug: str
     variant_id: UUID
     revision_id: UUID
+    # Null on a create-only load, which starts no session.
     session_id: str | None = None
     execution_id: str | None = None
     input_id: UUID | None = None
     replayed: bool
+    # Template files not written: the agent has no drive created in this load.
+    skipped_files: list[str] = []
+    # Set on a create-only load only.
+    first_message: TemplateFirstMessage | None = None
 
 
 class TemplateValidationIssue(BaseModel):

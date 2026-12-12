@@ -212,7 +212,7 @@ describe("runs", () => {
 })
 
 describe("filters, reasons, ranges, format", () => {
-    it("ORs model picks because `in` on an attribute matches nothing", () => {
+    it("ORs exact model picks because `in` on an attribute matches nothing", () => {
         expect(filterConditions({agent: ["a1"], model: ["sonnet", "haiku"]})).toEqual([
             {field: "references", operator: "in", value: [{id: "a1"}]},
             {
@@ -221,14 +221,16 @@ describe("filters, reasons, ranges, format", () => {
                     {
                         field: "attributes",
                         key: "ag.data.parameters.agent.llm.model",
-                        operator: "is",
+                        operator: "matches",
                         value: "sonnet",
+                        options: {case_sensitive: true, exact_match: true},
                     },
                     {
                         field: "attributes",
                         key: "ag.data.parameters.agent.llm.model",
-                        operator: "is",
+                        operator: "matches",
                         value: "haiku",
+                        options: {case_sensitive: true, exact_match: true},
                     },
                 ],
             },
@@ -263,5 +265,11 @@ describe("filters, reasons, ranges, format", () => {
         expect(formatMetric("runs", 3060)).toBe("3,060")
         expect(niceMax(13)).toBe(20)
         expect(formatMetric("runs", 2.5, true)).toBe("2.5")
+    })
+})
+
+describe("formatMetric short cost", () => {
+    it("shows zero as $0 on axis ticks", () => {
+        expect(formatMetric("cost", 0, true)).toBe("$0")
     })
 })

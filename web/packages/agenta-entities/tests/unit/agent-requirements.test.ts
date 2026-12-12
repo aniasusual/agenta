@@ -5,8 +5,8 @@ import {
     canFixRequirement,
     isPersonalRequirement,
     modelRequirement,
-    needsSetupReasonLabel,
     requirementAtPath,
+    requirementFixMessage,
     requirementForItem,
     type AgentRequirementItem,
 } from "../../src/workflow/requirements"
@@ -100,13 +100,23 @@ describe("modelRequirement", () => {
     })
 })
 
-describe("needsSetupReasonLabel and canFixRequirement", () => {
-    it("words known reasons and drops unknown ones", () => {
-        expect(needsSetupReasonLabel("not_available")).toBe("No longer available")
-        expect(needsSetupReasonLabel("needs_sign_in")).toBe("Sign-in expired")
-        expect(needsSetupReasonLabel("needs_your_account")).toBeNull()
+describe("requirementFixMessage", () => {
+    it("reads the server's fix and parses it from the wire", () => {
+        const fix = "Open the provider nogw in Settings and save it once."
+        const parsed = agentRequirementsSchema.parse({
+            requirements: [{...model, detail: {code: "endpoint_not_found", message: fix}}],
+        })
+        expect(requirementFixMessage(parsed.requirements?.[0])).toBe(fix)
     })
 
+    it("has no fix without a message, and for no requirement", () => {
+        expect(requirementFixMessage(req({detail: {code: "endpoint_not_found"}}))).toBeUndefined()
+        expect(requirementFixMessage(req({detail: {code: "x", message: "  "}}))).toBeUndefined()
+        expect(requirementFixMessage(undefined)).toBeUndefined()
+    })
+})
+
+describe("canFixRequirement", () => {
     it("lets a viewer act only with edit or sign-in rights", () => {
         expect(canFixRequirement(model)).toBe(true)
         expect(canFixRequirement(linear)).toBe(true)

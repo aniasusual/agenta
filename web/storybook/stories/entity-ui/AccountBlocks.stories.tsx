@@ -11,7 +11,7 @@ import {IntegrationAccountBlock} from "../../../packages/agenta-entity-ui/src/Dr
 import {McpAccountBlock} from "../../../packages/agenta-entity-ui/src/DrillInView/SchemaControls/agentTemplate/accounts/McpAccountBlock"
 import {IntegrationPermissionDrawer} from "../../../packages/agenta-entity-ui/src/DrillInView/SchemaControls/agentTemplate/IntegrationPermissionDrawer"
 import type {
-    GatewayConnectionAccount,
+    GatewayConnectionSource,
     ParsedGatewayConnection,
 } from "../../../packages/agenta-entity-ui/src/DrillInView/SchemaControls/toolUtils"
 import type {StoryScope} from "../../.storybook/decorators/withAgentaData"
@@ -103,14 +103,14 @@ const seeded = ({
 
 function DrawerHost({initial}: {initial: ParsedGatewayConnection}) {
     const [entry, setEntry] = useState(initial)
-    const onChange = (account: GatewayConnectionAccount) =>
+    const onChange = (source: GatewayConnectionSource) =>
         setEntry((current) =>
-            account.accountSource === "user"
+            source.accountSource === "user"
                 ? {...current, connection: "", accountSource: "user"}
-                : {...current, connection: account.slug, accountSource: undefined},
+                : {...current, connection: source.slug, accountSource: undefined},
         )
     return (
-        <div data-vrt-subject className="min-h-[560px]">
+        <div className="min-h-[560px]">
             <IntegrationPermissionDrawer
                 open
                 onClose={() => undefined}
@@ -204,15 +204,30 @@ function McpHost({initial}: {initial: MCPEndpoint}) {
     const [source, setSource] = useState<"user" | "agent">("user")
     return (
         <div className="w-[480px]">
-            <McpAccountBlock endpoint={initial} source={source} onChange={setSource} />
+            <McpAccountBlock
+                endpoint={initial}
+                source={source}
+                onChange={setSource}
+                context={{revisionId: null, workflowId: "wf-story", agent: {}}}
+            />
         </div>
     )
 }
 
-/** Each person's own sign-in, and the viewer is signed in. */
+/** Each person's own sign-in, and the viewer is signed in; the server gave no account name. */
 export const McpSignedIn: Story = {
     parameters: seeded(),
     render: () => <McpHost initial={endpoint({user_sign_in: {is_ready: true}})} />,
+}
+
+/** Each person's own sign-in, signed in, with the account name the server gave (task 39.2). */
+export const McpSignedInWithName: Story = {
+    parameters: seeded(),
+    render: () => (
+        <McpHost
+            initial={endpoint({user_sign_in: {is_ready: true, account_name: "Lena at Acme"}})}
+        />
+    ),
 }
 
 /** Each person's own sign-in, and the viewer has none yet. */

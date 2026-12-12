@@ -1,5 +1,8 @@
 import {useCallback, useMemo} from "react"
 
+import {builderAgentWorkflowIdAtom} from "@agenta/entities/workflow"
+import {createT} from "@agenta/i18n"
+import builderPageCatalog from "@agenta/i18n/catalogs/builder.page"
 import {
     EMPTY_FILTERS,
     PATH,
@@ -24,7 +27,7 @@ import {
 import {useAtomValue} from "jotai"
 
 import {SERIES_COLORS, analyticsColor} from "./colors"
-import {UNKNOWN_AGENT} from "./labels"
+import {unknownAgentLabel} from "./labels"
 
 export interface QueryStatus {
     pending: boolean
@@ -51,7 +54,13 @@ export const useAnalyticsBuckets = (
     window: AnalyticsWindow,
     filters: AnalyticsFilters,
     focus: AnalyticsFocus | null = null,
-) => useAtomValue(analyticsBucketsAtomFamily({name, window, filters, focus}))
+    enabled = true,
+) =>
+    useAtomValue(
+        analyticsBucketsAtomFamily(
+            enabled ? {name, window, filters, focus} : {name, window, filters, focus, enabled},
+        ),
+    )
 
 const AGENT_PATHS = [PATH.agentApp, PATH.agentWorkflow]
 
@@ -165,10 +174,23 @@ export const useAnalyticsSplit = (
     }, [query, window])
 }
 
-/** A name lookup for agent ids; unknown ids read as "Unknown agent" until they resolve. */
+const tBuilder = createT(builderPageCatalog)
+
+/**
+ * A name lookup for agent ids; unknown ids read as "Unknown agent" until they resolve. The agent
+ * list leaves out the Builder, so its id reads as "Builder" when its artifact has no name.
+ */
 export const useAgentNames = (ids: string[]) => {
     const names = useAtomValue(analyticsAgentNamesAtomFamily(ids))
-    return useCallback((id: string) => names[id] ?? UNKNOWN_AGENT, [names])
+    const builderId = useAtomValue(builderAgentWorkflowIdAtom)
+    return useCallback(
+        (id: string) =>
+            names[id] ??
+            (builderId && id === builderId
+                ? tBuilder("builder.page.builder")
+                : unknownAgentLabel()),
+        [names, builderId],
+    )
 }
 
 /** Splits cost one request per key, so they stop here. */

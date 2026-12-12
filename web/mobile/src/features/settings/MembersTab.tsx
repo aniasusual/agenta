@@ -5,11 +5,15 @@ import {projectPermissionQueryPrefix} from "@agenta/entities/access"
 import type {WorkspaceMember} from "@agenta/entities/organization"
 import {
     assignWorkspaceRole,
-    fetchOfferedRoles,
     inviteToWorkspace,
     removeFromWorkspace,
+    resendInviteToWorkspace,
 } from "@agenta/entities/organization"
 import {requestPasswordReset, updateUsername, useProfile} from "@agenta/entities/profile"
+import {useT} from "@agenta/i18n"
+import commonCatalog from "@agenta/i18n/catalogs/common"
+import settingsMemberRolesCatalog from "@agenta/i18n/catalogs/settings.memberRoles"
+import settingsMembersTabCatalog from "@agenta/i18n/catalogs/settings.membersTab"
 import {MembersPage} from "@agenta/settings-ui"
 import {betaDeveloperModeActiveAtom} from "@agenta/shared/state"
 import {LoadError} from "@agenta/ui/components/presentational"
@@ -36,20 +40,24 @@ import {
     SelectTrigger,
     SelectValue,
 } from "@agenta/ui/ui"
-import {useMutation, useQuery, useQueryClient} from "@tanstack/react-query"
+import {useMutation, useQueryClient} from "@tanstack/react-query"
 import {useAtomValue} from "jotai"
 import {useRouter} from "next/compat/router"
 
 import {useProjectPermission} from "../context/useProjectPermission"
 
+import {ConfirmModalDialog} from "./ConfirmModalDialog"
 import {InvitedLinkDialog, type InvitedLink} from "./InvitedLinkDialog"
 import {memberRole, MemberRoleCell, memberRoleLabel} from "./MemberRoleCell"
 import {ResetPasswordLinkDialog} from "./ResetPasswordLinkDialog"
 import type {SettingsTabProps} from "./settingsTabProps"
+import {useConfirmModal} from "./useConfirmModal"
+import {useOfferedRoles} from "./useOfferedRoles"
 import {useSettingsOrg} from "./useSettingsOrg"
 
 /** Mobile binding for Members: invite and remove as dialogs, your own name renamed in place. */
 export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsTabProps) => {
+    const t = useT(commonCatalog, settingsMemberRolesCatalog, settingsMembersTabCatalog)
     const {user: signedInUser} = useProfile()
     const {organizationId, org, loading, failed, retry} = useSettingsOrg(routeWorkspaceId)
     const members = org.data?.default_workspace?.members ?? []
@@ -66,6 +74,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
     const [roleError, setRoleError] = useState<string | null>(null)
     const [resetTarget, setResetTarget] = useState<WorkspaceMember | null>(null)
     const [invitedLink, setInvitedLink] = useState<InvitedLink | null>(null)
+    const resendDialog = useConfirmModal()
     const queryClient = useQueryClient()
 
     // Knowing the workspace is the floor; each verb below also asks the backend what this
@@ -98,18 +107,13 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
         (signedInMember ? ["admin", "owner"].includes(memberRole(signedInMember)) : false)
 
     // The roles this organization offers, which is what an invite and a role change may set.
-    // Keyed by organization, because another organization on another plan offers another set.
-    const roles = useQuery({
-        queryKey: ["offered-roles", organizationId, projectId],
-        queryFn: () => fetchOfferedRoles(projectId),
-        enabled: Boolean(projectId) && (inviteOpen || canChangeRoles),
-    })
-    const offeredRoles = (roles.data ?? []).map((entry) => entry.role_name)
+    const roles = useOfferedRoles(projectId, inviteOpen || canChangeRoles)
+    const offeredRoles = roles.roles
 
     const emailValid = isValidEmailAddress(email.trim())
     const showEmailError = emailTouched && Boolean(email.trim()) && !emailValid
     // A role is required wherever the API offers roles; still loading counts as offered.
-    const roleMissing = (roles.isPending || offeredRoles.length > 0) && !role
+    const roleMissing = (roles.loading || offeredRoles.length > 0) && !role
 
     const closeInvite = () => {
         setInviteOpen(false)
@@ -134,7 +138,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
             onChanged()
         },
         onError: (cause: unknown) =>
-            setError((cause as Error)?.message || "Unable to send the invitation"),
+            setError((cause as Error)?.message || t("settings.membersTab.inviteError")),
     })
 
     const removeMutation = useMutation({
@@ -152,8 +156,36 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
             onChanged()
         },
         onError: (cause: unknown) =>
-            setError((cause as Error)?.message || "Unable to remove the member"),
+            setError((cause as Error)?.message || t("settings.membersTab.removeError")),
     })
+
+    // Without an email service the API answers with a new link, shown like an invite's.
+    const resendInvite = (member: WorkspaceMember) =>
+        resendDialog.confirm({
+            title: t("settings.membersTab.resendTitle"),
+            message: t("settings.membersTab.resendConfirm", {name: member.user.email}),
+            okText: t("settings.membersTab.resendAction"),
+            danger: false,
+            onOk: async () => {
+                let response: {url?: unknown}
+                try {
+                    response = await resendInviteToWorkspace(
+                        {
+                            organizationId: organizationId!,
+                            workspaceId: workspaceId!,
+                            email: member.user.email,
+                        },
+                        true,
+                    )
+                } catch {
+                    throw new Error(t("settings.membersTab.resendError"))
+                }
+                if (typeof response?.url === "string") {
+                    setInvitedLink({email: member.user.email, url: response.url})
+                }
+                onChanged()
+            },
+        })
 
     const roleMutation = useMutation({
         mutationFn: ({member, role: next}: {member: WorkspaceMember; role: string}) =>
@@ -177,12 +209,11 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
         onError: (cause: unknown) => {
             const detail = (cause as {response?: {data?: {detail?: unknown}}})?.response?.data
                 ?.detail
-            setRoleError(typeof detail === "string" ? detail : "Unable to change the role")
+            setRoleError(typeof detail === "string" ? detail : t("settings.membersTab.roleError"))
         },
     })
 
-    if (failed)
-        return <LoadError title="Could not load this organization's members" onRetry={retry} />
+    if (failed) return <LoadError title={t("settings.membersTab.loadError")} onRetry={retry} />
 
     return (
         <MembersPage
@@ -210,6 +241,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
                 />
             )}
             onInvite={() => setInviteOpen(true)}
+            onResendInvite={resendInvite}
             onRemove={(member) => {
                 setError(null)
                 setPendingRemoval(member)
@@ -222,7 +254,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
             }}
         >
             {roleError ? (
-                <p role="alert" className="m-0 mt-2 text-sm text-colorError">
+                <p role="alert" className="m-0 mt-2 text-body text-destructive">
                     {roleError}
                 </p>
             ) : null}
@@ -230,9 +262,9 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
             <Dialog open={inviteOpen} onOpenChange={(next) => (next ? undefined : closeInvite())}>
                 <DialogContent>
                     <DialogHeader>
-                        <DialogTitle>Invite members</DialogTitle>
+                        <DialogTitle>{t("settings.membersTab.inviteTitle")}</DialogTitle>
                         <DialogDescription>
-                            They join this organization once they accept.
+                            {t("settings.membersTab.inviteDescription")}
                         </DialogDescription>
                     </DialogHeader>
                     <div className="flex flex-col gap-3">
@@ -246,8 +278,8 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
                             placeholder="name@company.com"
                         />
                         {showEmailError ? (
-                            <p className="m-0 text-sm text-colorError">
-                                Enter a valid email address
+                            <p className="m-0 text-body text-destructive">
+                                {t("settings.membersTab.invalidEmail")}
                             </p>
                         ) : null}
                         {offeredRoles.length ? (
@@ -255,18 +287,18 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
                                 {/* Full width, like the field above it — the trigger's
                                     default is fit-to-content, which left it stranded. */}
                                 <SelectTrigger className="w-full">
-                                    <SelectValue placeholder="Role" />
+                                    <SelectValue placeholder={t("common.role")} />
                                 </SelectTrigger>
                                 <SelectContent>
                                     {offeredRoles.map((entry) => (
                                         <SelectItem key={entry} value={entry}>
-                                            {memberRoleLabel(entry)}
+                                            {memberRoleLabel(entry, t)}
                                         </SelectItem>
                                     ))}
                                 </SelectContent>
                             </Select>
                         ) : null}
-                        {error ? <p className="m-0 text-sm text-colorError">{error}</p> : null}
+                        {error ? <p className="m-0 text-body text-destructive">{error}</p> : null}
                     </div>
                     <DialogFooter>
                         <Button
@@ -274,7 +306,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
                             onClick={closeInvite}
                             disabled={inviteMutation.isPending}
                         >
-                            Cancel
+                            {t("common.cancel")}
                         </Button>
                         <Button
                             disabled={!emailValid || roleMissing || inviteMutation.isPending}
@@ -283,12 +315,15 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
                                 inviteMutation.mutate(email.trim())
                             }}
                         >
-                            {inviteMutation.isPending ? "Sending…" : "Send invitation"}
+                            {inviteMutation.isPending
+                                ? t("settings.membersTab.sending")
+                                : t("settings.membersTab.sendInvitation")}
                         </Button>
                     </DialogFooter>
                 </DialogContent>
             </Dialog>
 
+            <ConfirmModalDialog dialog={resendDialog} />
             <InvitedLinkDialog invited={invitedLink} onClose={() => setInvitedLink(null)} />
 
             <ResetPasswordLinkDialog
@@ -305,15 +340,17 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
             >
                 <AlertDialogContent>
                     <AlertDialogHeader>
-                        <AlertDialogTitle>Remove member</AlertDialogTitle>
+                        <AlertDialogTitle>{t("settings.membersTab.removeTitle")}</AlertDialogTitle>
                         <AlertDialogDescription>
-                            They lose access to this organization.
+                            {t("settings.membersTab.removeDescription")}
                         </AlertDialogDescription>
                     </AlertDialogHeader>
-                    <p className="m-0 text-sm">
-                        Remove {pendingRemoval?.user.username || pendingRemoval?.user.email}?
+                    <p className="m-0 text-body">
+                        {t("settings.membersTab.removeConfirm", {
+                            name: pendingRemoval?.user.username || pendingRemoval?.user.email || "",
+                        })}
                     </p>
-                    {error ? <p className="m-0 text-sm text-colorError">{error}</p> : null}
+                    {error ? <p className="m-0 text-body text-destructive">{error}</p> : null}
                     <AlertDialogFooter>
                         <AlertDialogCancel asChild>
                             <Button
@@ -321,7 +358,7 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
                                 onClick={() => setPendingRemoval(null)}
                                 disabled={removeMutation.isPending}
                             >
-                                Cancel
+                                {t("common.cancel")}
                             </Button>
                         </AlertDialogCancel>
                         {/* Stays open for the error; the mutation clears pendingRemoval on success. */}
@@ -334,7 +371,9 @@ export const MembersTab = ({workspaceId: routeWorkspaceId, projectId}: SettingsT
                                     if (pendingRemoval) removeMutation.mutate(pendingRemoval)
                                 }}
                             >
-                                {removeMutation.isPending ? "Removing…" : "Remove"}
+                                {removeMutation.isPending
+                                    ? t("settings.membersTab.removing")
+                                    : t("common.remove")}
                             </Button>
                         </AlertDialogAction>
                     </AlertDialogFooter>

@@ -23,13 +23,12 @@ from oss.src.core.embeds.exceptions import (
 )
 from oss.src.apis.fastapi.git.exceptions import handle_git_exceptions
 from oss.src.apis.fastapi.workflows.exceptions import handle_workflow_exceptions
-from oss.src.core.workflows.change_set import ChangeSetError
+from oss.src.core.workflows.change_set import ChangeSetError, segment_name
 from oss.src.core.workflows.service import (
     RevisionConflictError,
     WorkflowsService,
     SimpleWorkflowsService,
 )
-from oss.src.core.workflows.types import InvalidAgentHarnessError
 from oss.src.core.environments.service import (
     EnvironmentsService,
 )
@@ -148,6 +147,19 @@ def _overlaps_sandbox_credentials(path: tuple[str, ...]) -> bool:
     return path[:common] == _SANDBOX_CREDENTIAL_PATH[:common]
 
 
+def _target_names(target: list) -> tuple[str, ...]:
+    """A delta target as names, by the change-set engine's own rule, so an item operation
+    on one credential counts as a change of the credentials. The names stop at a segment
+    that names nothing."""
+    names = []
+    for segment in target:
+        name = segment_name(segment)
+        if not isinstance(name, str):
+            break
+        names.append(name)
+    return tuple(names)
+
+
 def _changes_sandbox_credentials(value: Any, path: tuple[str, ...] = ()) -> bool:
     if hasattr(value, "model_dump"):
         value = value.model_dump(mode="json", exclude_none=True)
@@ -162,12 +174,8 @@ def _changes_sandbox_credentials(value: Any, path: tuple[str, ...] = ()) -> bool
             if _changes_sandbox_credentials(child, next_path):
                 return True
     elif isinstance(value, list):
-        if (
-            path[-1:] in (("target",), ("path",))
-            and value
-            and all(isinstance(item, str) for item in value)
-        ):
-            if _overlaps_sandbox_credentials(tuple(value)):
+        if path[-1:] in (("target",), ("path",)) and value:
+            if _overlaps_sandbox_credentials(_target_names(value)):
                 return True
         if path[-1:] == ("remove",):
             for item in value:
@@ -1883,6 +1891,12 @@ class WorkflowsRouter:
             count=len(workflow_revisions),
         )
 
+        if workflow_revision_query_request.include_data is False:
+            workflow_revisions = [
+                workflow_revision.model_copy(update={"data": None})
+                for workflow_revision in workflow_revisions
+            ]
+
         workflow_revisions_response = WorkflowRevisionsResponse(
             count=len(workflow_revisions),
             workflow_revisions=workflow_revisions,
@@ -1941,8 +1955,12 @@ class WorkflowsRouter:
                 status_code=400,
                 detail="workflow_revision.workflow_variant_id is required when committing a workflow revision.",
             )
-        # The agent comes from the variant, never from the body's own workflow id.
-        if not await self._allow_variant_agent(
+        # The agent comes from the variant, never from the body's own workflow id. A static
+        # workflow with editable fields is visible to the whole project and has no owner,
+        # and its variant has no row before the project's first commit.
+        if not self.workflows_service.static_editable_paths(
+            variant_id
+        ) and not await self._allow_variant_agent(
             request,
             action=Permission.EDIT_WORKFLOWS,
             workflow_variant_id=variant_id,
@@ -2038,10 +2056,6 @@ class WorkflowsRouter:
             )
         except RevisionConflictError as e:
             raise HTTPException(status_code=409, detail=e.to_detail()) from e
-        except InvalidAgentHarnessError as e:
-            # 422, the same status every other "your change is not committable" answer on this
-            # route uses: the request is well-formed, the configuration in it is not.
-            raise HTTPException(status_code=422, detail=e.to_detail()) from e
         except ChangeSetError as e:
             raise HTTPException(status_code=422, detail=e.to_detail()) from e
         except EmbedReferenceInconsistentError as e:

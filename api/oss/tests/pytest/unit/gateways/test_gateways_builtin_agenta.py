@@ -84,13 +84,13 @@ def vertex(monkeypatch):
 
     minted: List[dict] = []
 
-    async def _mint(self, *, credentials, project_id):
+    async def _mint(self, *, credentials, project_id, **_kwargs):
         minted.append({"credentials": credentials, "project_id": project_id})
         return _TOKEN, project_id
 
-    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+    from oss.src.core.gateways.llms.providers.passthrough.auth import _VertexTokenMinter
 
-    monkeypatch.setattr(VertexBase, "get_access_token_async", _mint)
+    monkeypatch.setattr(_VertexTokenMinter, "get_access_token_async", _mint)
     return minted
 
 
@@ -130,7 +130,10 @@ def test_agenta_serves_the_gemini_models_from_vertex(vertex):
     assert endpoint.data.models.allowlist == [
         "google/gemini-3.8-flash",
         "google/gemini-3.7-flash",
+        "google/gemini-4-hydrogen",
         "google/gemini-4-argon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-neon",
     ]
 
 

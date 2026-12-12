@@ -1,6 +1,7 @@
 """Public agent-tool configuration and resolution API."""
 
 from .compat import (
+    SINGLE_ENTRY_TOOL_TYPES,
     ToolConfigDiagnostic,
     ToolConfigParseResult,
     coerce_tool_config,
@@ -33,6 +34,7 @@ from .interfaces import (
 )
 from .models import (
     AGENTA_TOOLS,
+    ADDITIONAL_BUILDER_AGENT_TOOLS,
     AgentaToolsConfig,
     BuiltinToolConfig,
     CallbackToolSpec,
@@ -70,6 +72,7 @@ from .parsing import parse_tool_config
 from .resolver import EnvironmentToolSecretProvider, ToolResolver
 
 __all__ = [
+    "SINGLE_ENTRY_TOOL_TYPES",
     "ToolConfigBase",
     "ToolConfig",
     "BuiltinToolConfig",
@@ -87,6 +90,7 @@ __all__ = [
     "PlatformToolConfig",
     "AgentaToolsConfig",
     "AGENTA_TOOLS",
+    "ADDITIONAL_BUILDER_AGENT_TOOLS",
     "DEFAULT_AGENTA_TOOLS",
     "ToolSpec",
     "CallbackToolSpec",

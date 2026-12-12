@@ -1,8 +1,11 @@
+import type {ReactNode} from "react"
+
 import {ApprovalCard} from "@agenta/chat/components"
 import type {PendingApproval} from "@agenta/chat/model"
 
 import {ContentRail} from "@/components/ContentRail"
 
+import {ownsShortcutAt} from "./conversationFocus"
 import {isSteerEnabled} from "./steer"
 import type {ApprovalActions} from "./useApprovalActions"
 
@@ -20,21 +23,31 @@ export const ApprovalDock = ({
     actions,
     entityId,
     bottomMost = true,
+    phoneBottomMost = false,
     readOnly = false,
     readOnlyNote,
+    heading,
+    shortcuts = true,
 }: {
     /** Pending gates for the paused turn (index 0 is acted on first). */
     approvals: PendingApproval[]
     actions: ApprovalActions
-    /** The agent revision — enables "always allow" (a draft-config grant); absent on replay. */
+    /** The agent revision — enables "always allow" (a write to its configuration; in a builder
+     *  chat, the builder's own); absent on replay. */
     entityId?: string
     /** False when the composer renders below — only the bottom-most element pads the safe area. */
     bottomMost?: boolean
+    /** On a phone the composer hides while the card waits, so the card pads the safe area there. */
+    phoneBottomMost?: boolean
     /** The reader cannot answer (no `can_send`, or not known yet): the card shows, but answers
      *  nothing, and no shortcut or tap reaches `actions`. */
     readOnly?: boolean
     /** Shown in place of the actions while read-only (it names who can answer). */
     readOnlyNote?: string | null
+    /** A line above the card: on another session's card, which session asks. */
+    heading?: ReactNode
+    /** False for another session's card, so the chat's own shortcuts answer only its own card. */
+    shortcuts?: boolean
 }) => {
     const locked = readOnly || Boolean(readOnlyNote)
     const busy = actions.phase === "resuming"
@@ -43,13 +56,17 @@ export const ApprovalDock = ({
     if (approvals.length === 0) return null
     return (
         <div
-            className={`bg-background shrink-0 px-3 pt-3 ${
+            // The card sits 16 px in: the builder panel and a phone.
+            className={`bg-background shrink-0 px-4 pt-3 ${
                 // When the composer sits below it brings its own top padding, so only the
                 // bottom-most dock pads the safe area — a full pb here just doubles the gap.
                 bottomMost ? "pb-[calc(0.75rem+env(safe-area-inset-bottom))]" : "pb-0"
-            }`}
+            } ${phoneBottomMost ? "max-sm:pb-[calc(0.75rem+env(safe-area-inset-bottom))]" : ""}`}
         >
             <ContentRail>
+                {heading ? (
+                    <p className="text-muted-foreground m-0 mb-1.5 truncate text-meta">{heading}</p>
+                ) : null}
                 <ApprovalCard
                     approvals={approvals}
                     responding={busy}
@@ -60,6 +77,9 @@ export const ApprovalDock = ({
                     touch
                     readOnly={locked}
                     readOnlyNote={readOnlyNote}
+                    // Two conversations can each show a card: a key answers the focused one only.
+                    // Another session's card (shortcuts off) never takes the keys.
+                    ownsShortcut={shortcuts ? ownsShortcutAt : () => false}
                     errorText={actions.phase === "error" ? actions.errorText : null}
                     onRespond={({approvalId, approved, message}) => {
                         if (!locked) actions.respond({approvalId, approved, message})

@@ -605,7 +605,11 @@ async def test_writes_invalidate_and_publish(people):
         visibility=Visibility.PRIVATE,
     )
     assert people.invalidations.calls == [
-        {"project_id": people.project_id, "artifact_ids": [artifact_id]}
+        {
+            "project_id": people.project_id,
+            "artifact_ids": [artifact_id],
+            "mount_ids": [],
+        }
     ]
     (event,) = people.events.calls
     assert event["resource"].id == str(artifact_id)
@@ -1139,6 +1143,10 @@ async def test_channel_routes_answer_a_private_agent_as_not_found(route):
     )
     request.state.project_id = str(uuid4())
     request.state.user_id = str(uuid4())
+    # A person sets up channels; a private agent of someone else reads as not found.
+    request.state.principal = PrincipalRef(
+        kind=PrincipalKind.HUMAN, id=UUID(request.state.user_id)
+    )
     agent_id = uuid4()
     calls = {
         "create_channel_agent": lambda: router.create_channel_agent(

@@ -155,7 +155,7 @@ describe("Slice 3 — Streaming NDJSON Keepalive & Relay Abort Propagation for w
       [wfSpec],
       {
         endpoint: `http://127.0.0.1:${addr.port}/api/tools/call`,
-        authorization: "Secret tok",
+        credential: () => "Secret tok",
       },
       undefined,
       undefined,

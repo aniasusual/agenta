@@ -145,6 +145,7 @@ vi.mock("@agenta/chat/model", () => ({
     isSessionTurnStopping: () => false,
     deriveRemoteTurnPresentation: () => ({showActivity: false}),
 }))
+vi.mock("@agenta/chat/skin", () => ({resolveToolDisplay: (name: string) => ({label: name})}))
 vi.mock("@agenta/chat/assets", () => ({
     latestTurnId: () => null,
     resolveStopExecution: vi.fn(),
@@ -167,9 +168,13 @@ vi.mock("@agenta/entities/session", async () => {
 vi.mock("@agenta/entities/workflow", async () => {
     const {atom} = await import("jotai")
     const ready = atom(true)
+    const notPending = atom(false)
+    const name = atom("Support triage")
     return {
         invalidateAgentCommittedRevisionCache: vi.fn(),
+        builderAgentModelPendingAtomFamily: () => notPending,
         workflowBuildKitOverlayReadyAtomFamily: () => ready,
+        workflowMolecule: {selectors: {artifactName: () => name}},
     }
 })
 vi.mock("@agenta/entity-ui/agent", () => ({AgentIntroCard: () => null}))
@@ -188,7 +193,7 @@ vi.mock("@agenta/ui/app-message", () => ({
     modal: dialog,
 }))
 vi.mock("@agenta/ui/components/presentational", () => ({ChatBubble: () => null}))
-vi.mock("@agenta/ui/quote-selection", () => ({QuoteSelectionLayer: () => null}))
+vi.mock("@agenta/editor/quote-selection", () => ({QuoteSelectionLayer: () => null}))
 vi.mock("@agenta/ui/shortcuts", () => ({
     isAltChord: (e: KeyboardEvent) => e.altKey && !e.ctrlKey && !e.metaKey,
 }))
@@ -231,6 +236,7 @@ vi.mock("@/features/sessions/useLivenessPoll", () => ({
 }))
 vi.mock("@/features/wallet/useWalletSummary", () => ({
     useWalletSummary: () => ({data: undefined, isLoading: false}),
+    walletSummaryKey: (projectId: string) => ["wallet", "summary", projectId],
 }))
 vi.mock("@/features/chat/buildKitWait", () => ({waitForBuildKit: async () => true}))
 vi.mock("@/features/chat/hasUnsavedConfigEdits", () => ({hasUnsavedConfigEdits: () => false}))
@@ -255,6 +261,7 @@ vi.mock("@/features/chat/states/PendingTaskError", () => ({
     ),
 }))
 vi.mock("@/features/chat/ConnectModelStrip", () => ({ConnectModelStrip: () => null}))
+vi.mock("@/features/wallet/CreditAlertStrip", () => ({CreditAlertStrip: () => null}))
 vi.mock("@/features/chat/useOpenModelSetup", () => ({useOpenModelSetup: () => vi.fn()}))
 vi.mock("@/features/chat/setupFailureRefresh", () => ({refreshOnSetupFailure: () => undefined}))
 vi.mock("@/features/chat/Composer", () => ({
@@ -284,6 +291,13 @@ vi.mock("@/features/chat/useApprovalActions", () => ({
     useApprovalActions: () => ({phase: "idle", errorText: null, respond: vi.fn()}),
 }))
 vi.mock("@/features/chat/useSessionWatch", () => ({useSessionWatch: () => ({connected: true})}))
+// No child session waits here; the child cards have their own test.
+vi.mock("@/features/chat/useChildApprovals", () => ({useChildApprovals: () => []}))
+vi.mock("@/features/chat/ChildSessionApproval", () => ({ChildSessionApproval: () => null}))
+// The builder follow reads `@agenta/playground/state`; it has its own test.
+vi.mock("@/features/builder/useBuilderCommitChecks", () => ({
+    useBuilderCommitChecks: () => undefined,
+}))
 vi.mock("@/features/chat/useStartBlankSession", () => ({useStartBlankSession: () => vi.fn()}))
 vi.mock("@/features/chat/useTranscriptAutoScroll", () => ({
     useTranscriptAutoScroll: () => ({ref: {current: null}, onScroll: vi.fn(), edgeMask: ""}),
@@ -317,7 +331,7 @@ const render = async () => {
         root.render(
             <Provider store={store}>
                 <LiveConversation
-                    embedded
+                    parentOwnsShell
                     entityId="rev-1"
                     sessionId="session-1"
                     projectId="proj-1"

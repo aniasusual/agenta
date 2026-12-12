@@ -6,7 +6,7 @@ import time
 from datetime import UTC, datetime
 from functools import wraps
 from inspect import isawaitable
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
@@ -14,12 +14,117 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from agenta.sdk.agents.platform.workflow import REFERENCE_TOOL_TIMEOUT_MS
+
 from sqlalchemy import text as sa_text
+
 from oss.src.dbs.postgres.shared.engine import get_transactions_engine
+from oss.src.core.access.principals import access_denied_error
+from oss.src.core.secrets.dtos import SecretOwner
+from oss.src.apis.fastapi.shared.personal import require_person, signed_in_person
+from oss.src.core.account_choices.policy import personal_accounts_enabled
+from oss.src.core.access.service import get_access_service
+from oss.src.core.access.types import AccessDenied
+from oss.src.core.access.context import get_request_access
+from oss.src.core.access.dtos import RunEnvelope
+from oss.src.core.access.principals import child_envelope
+from oss.src.core.sharing.admission import CHILD_RUN_BOUNDARY, RunAdmission
+from oss.src.core.sharing.types import AdmissionDenied
+from oss.src.middlewares.auth import request_run_envelope
+from oss.src.utils.exceptions import intercept_exceptions
+from oss.src.utils.logging import get_module_logger
+from oss.src.utils.caching import get_cache, invalidate_cache, set_cache
+
+from oss.src.apis.fastapi.tools.models import (
+    ToolCatalogActionResponse,
+    ToolCatalogActionsResponse,
+    ToolCatalogCategoriesResponse,
+    ToolCatalogIntegrationResponse,
+    ToolCatalogIntegrationsResponse,
+    ToolCatalogProviderResponse,
+    ToolCatalogProvidersResponse,
+    #
+    ToolConnectionCreateRequest,
+    ToolConnectionResponse,
+    ToolConnectionsResponse,
+    #
+    ToolCallResponse,
+    #
+    ToolResolveRequest,
+    ToolResolveResponse,
+    #
+    CapabilitiesQuery,
+)
+
+from oss.src.core.shared.dtos import Status
+from oss.src.core.tools.dtos import (
+    ToolCatalogActionDetails,  # noqa: F401
+    ToolCatalogProviderDetails,  # noqa: F401
+    ToolCatalogIntegrationDetails,  # noqa: F401
+    #
+    ToolCall,
+    ToolConnection,
+    ToolResult,
+    ToolResultData,
+    #
+    AgentError,
+    GatewaySearchResults,
+    #
+    CapabilitiesResult,
+)
+from oss.src.core.tools.exceptions import (
+    ActionNotFoundError,
+    AdapterError,
+    ConnectionInactiveError,
+    ConnectionInvalidError,
+    ConnectionNotFoundError,
+    DiscoveryUnsupportedError,
+    ProviderNotConfiguredError,
+    ProviderNotFoundError,
+    ToolKeyNotFoundError,
+    ToolNotInIntegrationError,
+    ToolSlugInvalidError,
+)
+from oss.src.core.tools.service import (
+    ToolsService,
+)
+from oss.src.core.gateway.connections.exceptions import (
+    AdapterError as ConnectionAdapterError,
+)
+from oss.src.core.gateway.connections.utils import decode_oauth_state
+from oss.src.core.workflows.service import WorkflowsService
+from oss.src.core.mounts.service import MountsService
+from oss.src.core.sessions.service import SessionsService
+from oss.src.core.tracing.service import TracingService
+from oss.src.core.tools.gate import GateReader
+from oss.src.core.tools.session_writes import SessionWriteServices
+from oss.src.core.tools.exceptions import PlatformToolHandlerError
+from oss.src.core.tools.platform_handlers import (
+    COMMIT_REVISION_CALL_REF,
+    CREATE_APP_CALL_REF,
+    LIST_STARTERS_CALL_REF,
+    READ_CONFIG_CALL_REF,
+    required_agent_owner,
+    required_agent_read_scope,
+    required_envelope,
+    dispatch_platform_tool_handler,
+    is_reserved_agenta_call_ref,
+    required_elevated_permission,
+)
+from oss.src.core.workflows.dtos import (
+    WorkflowServiceRequest,
+    WorkflowServiceRequestData,
+)
+from oss.src.core.shared.dtos import Reference
+from oss.src.utils.env import env
+
+from oss.src.core.access.permissions.types import Permission
+from oss.src.core.access.permissions.service import check_action_access
 from oss.src.apis.fastapi.shared.exceptions import FORBIDDEN_EXCEPTION
 from oss.src.apis.fastapi.shared.personal import require_person, signed_in_person
 from oss.src.apis.fastapi.sharing.utils import (
     agent_owner_for_request,
+    agent_read_scope_for_request,
     allow_agent,
     allow_resource,
     artifact_id_of,
@@ -407,15 +512,56 @@ class _WorkflowToolFlight:
         self.subscribers = 0
 
 
+class CallerDisconnectWatch:
+    """Whether the caller closed its request, for the session waits.
+
+    Starlette's `Request.is_disconnected()` reads `receive` inside an already cancelled
+    scope. Behind a `BaseHTTPMiddleware` (the auth middleware is one), that `receive`
+    always yields first, so the check never sees the disconnect. One background task
+    that awaits `receive` sees it as soon as the server reports it. The task starts on
+    the first check, so a call that never waits starts none, and `close()` stops it
+    when the call returns."""
+
+    def __init__(self, request: Any) -> None:
+        self._receive = getattr(request, "receive", None)
+        self._gone = asyncio.Event()
+        self._task: Optional[asyncio.Task] = None
+
+    async def __call__(self) -> bool:
+        if self._receive is None:
+            return False
+        if self._task is None:
+            self._task = asyncio.create_task(self._listen())
+            await asyncio.sleep(0)
+        return self._gone.is_set()
+
+    async def _listen(self) -> None:
+        try:
+            while True:
+                message = await self._receive()
+                if message.get("type") == "http.disconnect":
+                    self._gone.set()
+                    return
+        except Exception:  # noqa: BLE001 - an unreadable transport reads as connected
+            return
+
+    def close(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+
+
 class ToolsRouter:
     def __init__(
         self,
         *,
         tools_service: ToolsService,
         run_admission: RunAdmission,
-        workflows_service: WorkflowsService | None = None,
-        tracing_service: TracingService | None = None,
-        mounts_service: MountsService | None = None,
+        workflows_service: Optional[WorkflowsService] = None,
+        tracing_service: Optional[TracingService] = None,
+        mounts_service: Optional[MountsService] = None,
+        sessions_service: Optional[SessionsService] = None,
+        gate_reader: Optional[GateReader] = None,
+        session_writes: Optional[SessionWriteServices] = None,
         workflow_heartbeat_interval_s: float = 5.0,
     ):
         self.tools_service = tools_service
@@ -434,6 +580,14 @@ class ToolsRouter:
         self._workflow_flights: dict[tuple[str, str, str], _WorkflowToolFlight] = {}
         self._parent_run_sessions: dict[str, str] = {}
         self._child_session_locks: dict[str, asyncio.Lock] = {}
+        # The session read handlers (list_sessions, read_session, read_session_spans).
+        self.sessions_service = sessions_service
+        # Reads the session facts `resolve_gate` answers from.
+        self.gate_reader = gate_reader
+        # The session write handlers (start_session, send_session_message,
+        # wait_for_sessions, cancel_session). The composition sets it once the session
+        # starts service exists.
+        self.session_writes = session_writes
         self.router = APIRouter()
 
         # --- Tool Catalog ---
@@ -1674,6 +1828,7 @@ class ToolsRouter:
             arguments=body.data.function.arguments,
             workflows_service=self.workflows_service,
         )
+        caller_watch = CallerDisconnectWatch(request)
         try:
             response = await dispatch_platform_tool_handler(
                 call_ref=call_ref,
@@ -1691,11 +1846,27 @@ class ToolsRouter:
                     if required_agent_owner(call_ref=call_ref)
                     else None
                 ),
+                organization_id=_organization_id(request),
+                agent_read_scope=(
+                    await agent_read_scope_for_request(request)
+                    if required_agent_read_scope(call_ref=call_ref)
+                    else None
+                ),
+                # The calling run of a session op comes from the credential only.
+                access=get_request_access(),
+                sessions_service=self.sessions_service,
+                gate_reader=self.gate_reader,
+                session_writes=self.session_writes,
+                # A wait ends when the runner closes the request, so an abandoned wait
+                # never consumes a child update that it cannot return.
+                is_disconnected=caller_watch,
             )
         except AdmissionDenied as refusal:
             return _admission_error_result(body=body, child=envelope, refusal=refusal)
         except PlatformToolHandlerError as e:
             raise HTTPException(status_code=e.status_code, detail=e.message) from e
+        finally:
+            caller_watch.close()
 
         # The boundary reads only the generic result now. It used to reach into a
         # `TestRunResponse` by field name, so registering any second handler meant teaching
@@ -1710,8 +1881,9 @@ class ToolsRouter:
         # session holding a stale configuration and the playground showing an old revision
         # until something else invalidated it. The handler says whether it wrote; this
         # reuses the emitter already here rather than growing a second one.
-        if response.committed_revision:
+        if response.committed_revision or response.committed_other_agent_revision:
             await invalidate_cache(project_id=request.state.project_id)
+        if response.committed_revision:
             await _emit_committed_revision_data_event_from_outputs(
                 request=request,
                 outputs=response.committed_revision,
@@ -1725,6 +1897,10 @@ class ToolsRouter:
                 content=(
                     content.model_dump_json(exclude_none=True)
                     if isinstance(content, BaseModel)
+                    # Text goes to the model as it is: the marked form of a session
+                    # read is text, not a JSON string.
+                    else content
+                    if isinstance(content, str)
                     else json.dumps(content)
                 ),
             ),
@@ -2103,7 +2279,7 @@ class ToolsRouter:
         try:
             # Resolves the child's target once and leaves it on the request, so the
             # invoke runs what was checked.
-            await self.run_admission.admit_request(
+            agent_artifact_id = await self.run_admission.admit_request(
                 envelope=child,
                 session_id=child_session_id,
                 project_id=project_id,
@@ -2118,20 +2294,39 @@ class ToolsRouter:
             or self.workflows_service.invoke_workflow
         )
         user_id = UUID(request.state.user_id)
-        timeout_s = float(env.runner.workflow_tools_timeout_seconds)
+        limit_s = REFERENCE_TOOL_TIMEOUT_MS / 1000
 
         accept_header = (request.headers.get("accept") or "").lower()
         wants_ndjson = "application/x-ndjson" in accept_header
 
-        async def _invoke_with_child_lock() -> Any:
-            if not child_session_id:
+        def _timeout_tool_call_response() -> ToolCallResponse:
+            log.warning("Workflow tool '%s' timed out", slug)
+            return _agent_error_result(
+                body=body,
+                error=AgentError(
+                    code="workflow_tool_timeout",
+                    message=(
+                        f"Workflow tool '{slug}' did not answer within "
+                        f"{REFERENCE_TOOL_TIMEOUT_MS // 60_000} minutes."
+                    ),
+                    retryable=False,
+                ),
+            )
+
+        async def _invoke_once() -> Any:
+            async with asyncio.timeout(limit_s):
                 return await invoke_fn(
                     project_id=project_id,
                     user_id=user_id,
                     request=invoke_request,
                     envelope=child,
-                    timeout_s=timeout_s,
+                    timeout=limit_s,
+                    admitted_agent_id=agent_artifact_id,
                 )
+
+        async def _invoke_with_child_lock() -> Any:
+            if not child_session_id:
+                return await _invoke_once()
             lock_key = f"{project_id}:{child_session_id}"
             lock = self._child_session_locks.get(lock_key)
             if lock is None:
@@ -2142,24 +2337,19 @@ class ToolsRouter:
                 lock = asyncio.Lock()
                 self._child_session_locks[lock_key] = lock
             async with lock:
-                return await invoke_fn(
-                    project_id=project_id,
-                    user_id=user_id,
-                    request=invoke_request,
-                    envelope=child,
-                    timeout_s=timeout_s,
-                )
+                return await _invoke_once()
 
         if not wants_ndjson:
             try:
                 response = await _invoke_with_child_lock()
+            except (httpx.TimeoutException, TimeoutError):
+                return _timeout_tool_call_response()
             except Exception as e:
-                log.exception("Workflow tool invocation failed")
+                log.error("Workflow tool invocation failed", exc_info=True)
                 raise HTTPException(
                     status_code=502,
                     detail=f"Workflow tool '{slug}' invocation failed.",
                 ) from e
-
             return await self._build_workflow_tool_call_response(
                 request=request,
                 body=body,
@@ -2216,6 +2406,18 @@ class ToolsRouter:
                 try:
                     response = flight.task.result()
                 except asyncio.CancelledError:
+                    return
+                except (httpx.TimeoutException, TimeoutError):
+                    timeout_res = _timeout_tool_call_response()
+                    yield (
+                        json.dumps(
+                            {
+                                "kind": "result",
+                                "call": timeout_res.call.model_dump(mode="json"),
+                            }
+                        )
+                        + "\n"
+                    )
                     return
                 except Exception:
                     log.exception("Workflow tool invocation failed")
@@ -2340,6 +2542,15 @@ async def _emit_data_event(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _organization_id(request: Request) -> Optional[UUID]:
+    """The caller's organization, for links into the web app; None when the credential has none."""
+    organization_id = getattr(request.state, "organization_id", None)
+    try:
+        return UUID(str(organization_id)) if organization_id else None
+    except ValueError:
+        return None
 
 
 def _json_for_inline_script(value: Any) -> str:

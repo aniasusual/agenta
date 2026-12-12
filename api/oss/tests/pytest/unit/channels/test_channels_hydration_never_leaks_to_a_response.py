@@ -13,6 +13,11 @@ hydrate. If any of these routes started echoing the hydrated form, this is
 where it would show up.
 """
 
+from uuid import UUID as _PrincipalId
+
+from oss.src.core.access.dtos import PrincipalKind, PrincipalRef
+
+
 from typing import Any, Dict
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
@@ -80,7 +85,7 @@ class _FakeAdapter(ChannelAdapterInterface):
     async def verify_connection(self, *, connection, credentials):
         return {"team_id": "T1", "api_app_id": "A1"}
 
-    async def build_setup_document(self, *, request_url, locator=None):
+    async def build_setup_document(self, *, request_url, identity=None, locator=None):
         return None
 
 
@@ -212,6 +217,10 @@ def _make_request(method: str = "POST") -> Request:
     request = Request(scope)
     request.state.project_id = str(uuid4())
     request.state.user_id = str(uuid4())
+    # The caller is a person (channel setup refuses a request with no person).
+    request.state.principal = PrincipalRef(
+        kind=PrincipalKind.HUMAN, id=_PrincipalId(str(request.state.user_id))
+    )
     return request
 
 

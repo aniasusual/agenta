@@ -23,6 +23,7 @@ from agenta.sdk.redaction.context import redaction_context
 from agenta.sdk.redaction.redactor import Redactor
 
 from agenta.sdk.agents import (
+    AgentDrive,
     AgentRunFailed,
     AgentTemplate,
     ClaudeAgentTemplate,
@@ -47,14 +48,19 @@ from agenta.sdk.agents import (
     TraceContext,
 )
 from agenta.sdk.agents.platform_instructions import compose_platform_instructions
-from agenta.sdk.agents.connections import EnvironmentCredentialBinding
+from agenta.sdk.agents.connections import EnvironmentCredentialBinding, ModelRef
+from agenta.sdk.agents.connections.endpoints import build_gateway_resolved_connection
 from agenta.sdk.agents.dtos import ResolvedSandboxCredential
 from agenta.sdk.agents.platform.gateway import _derived_tool_specs
+from agenta.sdk.agents.platform import connections
 from agenta.sdk.agents.tools import (
+    CallbackToolSpec,
     CompiledTool,
     ResolvedGatewayIntegration,
     ResolvedGatewayPolicy,
+    coerce_tool_configs,
 )
+from agenta.sdk.agents.tools.resolver import gate_session_writes
 from agenta.sdk.agents.utils.effective_config import MAX_STAMPED_BYTES
 from agenta.sdk.agents.utils.wire import (
     _ERROR_MAX_LEN,
@@ -104,7 +110,11 @@ KNOWN_REQUEST_KEYS = {
     "skills",
     "sandboxPermission",
     "harnessFiles",
+    "drives",
+    "homeDrive",
+    "hasSessionDrive",
     "turnId",
+    "sessionTurnId",
     "detached",
     "projectId",
     "controlCommandId",
@@ -146,6 +156,28 @@ _DIRECT_CALL_TOOL = {
         "args_into": "data.inputs",
     },
 }
+
+
+def _session_write_tool() -> dict:
+    """A session write as the resolver sends it: `ask`, with the two policy fields the
+    runner forwards to `resolve_gate`. Built by the producer, so the golden pins what a
+    real resolve emits."""
+    [spec] = gate_session_writes(
+        [
+            CallbackToolSpec(
+                name="start_session",
+                description="Start a session with another agent.",
+                call_ref="tools.agenta.start_session",
+            )
+        ],
+        coerce_tool_configs(
+            [{"type": "reference", "slug": "email-writer", "permission": "ask"}]
+        ).tool_configs,
+        permission_default="allow",
+    )
+    return spec.to_wire()
+
+
 _CALLBACK = ToolCallback(
     endpoint="https://api.example/tools/call", authorization="Access tok-123"
 )
@@ -186,10 +218,20 @@ def _pi_payload():
             ],
             endpoint=Endpoint(base_url="https://api.openai.com/v1"),
         ),
-        custom_tools=[dict(_CUSTOM_TOOL), dict(_DIRECT_CALL_TOOL)],
+        custom_tools=[
+            dict(_CUSTOM_TOOL),
+            dict(_DIRECT_CALL_TOOL),
+            _session_write_tool(),
+        ],
         tool_callback=_CALLBACK,
         skills=[dict(_SKILL)],
         sandbox_permission=SandboxPermission(network={"mode": "off"}),
+        drives=[
+            AgentDrive(slug="quote-agent-files"),
+            AgentDrive(slug="price-lists", access="read"),
+            AgentDrive(slug="team-notes"),
+        ],
+        home_drive="quote-agent-files",
         system="You are Pi.",
         append_system="Be terse.",
     )
@@ -298,6 +340,9 @@ def _codex_payload():
                 value="github-secret",
             )
         ],
+        # An agent with no drive and no session drive.
+        drives=[],
+        has_session_drive=False,
     )
     return request_to_wire(
         harness=HarnessKind.CODEX,
@@ -335,12 +380,12 @@ def _gateway_connection_payload():
         agents_md="You are a helpful assistant.",
         model="gpt-5.5",
         # Straight from the producer, so the golden records what a real resolve emits.
-        custom_tools=_derived_tool_specs(list(gateway_policy.integrations)),
+        custom_tools=_derived_tool_specs(with_account=False),
         tool_callback=_CALLBACK,
         # Straight from the same producer path the adapters use, so the golden pins the
         # separate-field form (the guidance is spliced runner-side at environment build).
         platform_instructions=compose_platform_instructions(
-            list(gateway_policy.integrations)
+            gateway_policy.accounts_by_integration()
         ),
     )
     return request_to_wire(
@@ -348,6 +393,67 @@ def _gateway_connection_payload():
         sandbox="local",
         config=config,
         messages=[Message(role="user", content="close issue 12")],
+        trace=None,
+        session_id=None,
+        gateway_policy=gateway_policy,
+    )
+
+
+def _gateway_connection_multi_account_payload():
+    """A Pi run whose agent has two Gmail accounts and one Slack entry without an account.
+
+    Each account entry is keyed ``<integration>:<account>`` and carries both fields; the
+    Slack entry keeps the plain form. ``run_tool`` gains ``account`` and the prompt names the
+    accounts, because at least one entry has one.
+    """
+    gateway_policy = ResolvedGatewayPolicy(
+        integrations={
+            "gmail:work": ResolvedGatewayIntegration(
+                integration="gmail",
+                account="work",
+                provider="composio",
+                connection="gmail-main-7mx",
+                toolkit_version="20250901_00",
+                tools={
+                    "FETCH_EMAILS": CompiledTool(permission="allow", read_only=True),
+                    "SEND_EMAIL": CompiledTool(permission="ask", read_only=False),
+                },
+            ),
+            "gmail:personal": ResolvedGatewayIntegration(
+                integration="gmail",
+                account="personal",
+                provider="composio",
+                connection="gmail-secondary-xyz",
+                toolkit_version="20250901_00",
+                tools={
+                    "FETCH_EMAILS": CompiledTool(permission="allow", read_only=True),
+                    "SEND_EMAIL": CompiledTool(permission="deny", read_only=False),
+                },
+            ),
+            "slack": ResolvedGatewayIntegration(
+                provider="composio",
+                connection="slack-main-q2c",
+                toolkit_version="20250827_00",
+                tools={
+                    "SEND_MESSAGE": CompiledTool(permission="ask", read_only=False),
+                },
+            ),
+        }
+    )
+    config = PiAgentTemplate(
+        agents_md="You are a helpful assistant.",
+        model="gpt-5.5",
+        custom_tools=_derived_tool_specs(with_account=True),
+        tool_callback=_CALLBACK,
+        platform_instructions=compose_platform_instructions(
+            gateway_policy.accounts_by_integration()
+        ),
+    )
+    return request_to_wire(
+        harness=HarnessKind.PI,
+        sandbox="local",
+        config=config,
+        messages=[Message(role="user", content="reply from my work account")],
         trace=None,
         session_id=None,
         gateway_policy=gateway_policy,
@@ -453,6 +559,18 @@ def test_request_to_wire_gateway_connection_matches_golden(golden):
     assert set(payload) <= KNOWN_REQUEST_KEYS
 
 
+def test_request_to_wire_gateway_connection_multi_account_matches_golden(golden):
+    """Account entries ride ``gatewayPolicy`` under ``<integration>:<account>`` keys."""
+    payload = _gateway_connection_multi_account_payload()
+    assert payload == golden("run_request.gateway_connection.multi_account.json")
+    assert set(payload) <= KNOWN_REQUEST_KEYS
+    parsed = WireRunRequest.model_validate(payload)
+    work = parsed.gateway_policy.integrations["gmail:work"]
+    assert (work.integration, work.account) == ("gmail", "work")
+    slack = parsed.gateway_policy.integrations["slack"]
+    assert (slack.integration, slack.account) == (None, None)
+
+
 def test_gateway_policy_read_only_null_survives_the_round_trip(golden):
     """qa.md case C27, the Python half.
 
@@ -533,6 +651,13 @@ def test_request_to_wire_pi_matches_golden(golden):
     direct = payload["customTools"][1]
     assert direct["kind"] == "callback"
     assert "callRef" not in direct
+    # A session write rides as `ask`, with the tool's own permission and the Subagent
+    # entry permissions by slug, camelCase like the other spec fields.
+    session_write = payload["customTools"][2]
+    assert session_write["callRef"] == "tools.agenta.start_session"
+    assert session_write["permission"] == "ask"
+    assert session_write["configuredPermission"] == "allow"
+    assert session_write["targetPermissions"] == {"email-writer": "ask"}
     assert direct["call"] == {
         "method": "POST",
         "path": "/api/workflows/invoke",
@@ -685,6 +810,33 @@ def test_request_to_wire_omits_turn_id_when_none():
         messages=[Message(role="user", content="hi")],
     )
     assert "turnId" not in payload
+
+
+def test_request_to_wire_carries_session_turn_id_when_set():
+    # An approval resume runs as a new execution (turnId) of the turn that paused
+    # (sessionTurnId).
+    payload = request_to_wire(
+        harness=HarnessKind.PI,
+        sandbox="local",
+        config=PiAgentTemplate(),
+        messages=[Message(role="user", content="hi")],
+        turn_id="resume-1",
+        session_turn_id="turn-start",
+    )
+    assert payload["turnId"] == "resume-1"
+    assert payload["sessionTurnId"] == "turn-start"
+    assert set(payload) <= KNOWN_REQUEST_KEYS
+
+
+def test_request_to_wire_omits_session_turn_id_when_none():
+    payload = request_to_wire(
+        harness=HarnessKind.PI,
+        sandbox="local",
+        config=PiAgentTemplate(),
+        messages=[Message(role="user", content="hi")],
+        turn_id="turn-abc123",
+    )
+    assert "sessionTurnId" not in payload
 
 
 def test_request_to_wire_carries_detached_only_for_a_session():
@@ -1296,6 +1448,150 @@ def test_request_to_wire_carries_consumer_owned_model_connection():
         "credentialMode",
     ):
         assert removed not in payload
+
+
+def _pi_wire_model(resolved: ResolvedConnection) -> str:
+    return request_to_wire(
+        harness=HarnessKind.PI,
+        sandbox="local",
+        config=PiAgentTemplate(resolved_connection=resolved),
+        messages=[Message(role="user", content="hi")],
+    )["model"]
+
+
+_GATEWAY_ROUTE = {
+    "gateway_base_url": "https://api.x/api",
+    "gateway_credentials_value": "Secret gateway-token",
+}
+
+
+def _custom_provider_record(model: str) -> dict:
+    return {
+        "kind": "custom_provider",
+        "slug": "groqc",
+        "header": {"name": "groqc"},
+        "data": {
+            "kind": "custom",
+            "provider_slug": "groqc",
+            "provider": {"url": "https://api.groq.com/openai/v1", "key": "sk-own"},
+            "models": [{"slug": model}],
+            "model_keys": [f"groqc/custom/{model}"],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("upstream_model", "wire_model"),
+    [
+        # The runner strips one `openai/` from a custom route, so this one keeps its own.
+        ("openai/gpt-oss-120b", "openai/openai/gpt-oss-120b"),
+        ("llama-3.3-70b", "openai/llama-3.3-70b"),
+    ],
+)
+@pytest.mark.parametrize("gateway", [False, True])
+def test_pi_wire_model_keeps_a_custom_model_id_that_starts_with_the_provider(
+    upstream_model, wire_model, gateway
+):
+    resolved = connections._resolve_from_secrets(
+        secrets=[_custom_provider_record(upstream_model)],
+        model=ModelRef(
+            provider="openai",
+            model=f"groqc/custom/{upstream_model}",
+            connection={"mode": "agenta", "slug": "groqc"},
+        ),
+        harness="pi_core",
+        **(_GATEWAY_ROUTE if gateway else {}),
+    )
+    assert resolved.deployment == "custom"
+    assert resolved.model == upstream_model
+    assert _pi_wire_model(resolved) == wire_model
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "wire_model"),
+    [
+        # The `/m` picker saves a Pi catalog id, which carries its provider.
+        ("anthropic", "anthropic/claude-haiku-4-5", "anthropic/claude-haiku-4-5"),
+        ("openai", "openai/gpt-6.2-astra", "openai/gpt-6.2-astra"),
+        ("gemini", "gemini/gemini-4-neon", "gemini/gemini-4-neon"),
+        (
+            "openrouter",
+            "openrouter/anthropic/claude-haiku-4.5",
+            "openrouter/anthropic/claude-haiku-4.5",
+        ),
+        ("openai", "gpt-6.2-astra", "openai/gpt-6.2-astra"),
+    ],
+)
+@pytest.mark.parametrize("gateway", [False, True])
+def test_pi_wire_model_keeps_a_saved_provider_key_model_as_before(
+    provider, model, wire_model, gateway
+):
+    resolved = connections._resolve_from_secrets(
+        secrets=[
+            {
+                "kind": "provider_key",
+                "slug": f"{provider}-key",
+                "header": {"name": provider},
+                "data": {"kind": provider, "provider": {"key": "sk-provider"}},
+            }
+        ],
+        model=ModelRef(
+            provider=provider,
+            model=model,
+            connection={"mode": "agenta", "slug": f"{provider}-key"},
+        ),
+        harness="pi_core",
+        **(_GATEWAY_ROUTE if gateway else {}),
+    )
+    assert resolved.deployment == "direct"
+    assert _pi_wire_model(resolved) == wire_model
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "deployment", "namespace", "name", "wire_model"),
+    [
+        (
+            "openai",
+            "google/gemini-3.8-flash",
+            "custom",
+            "builtin",
+            "agenta",
+            "openai/google/gemini-3.8-flash",
+        ),
+        ("openai", "gpt-5.5", "mock", "builtin", "mock", "openai/gpt-5.5"),
+        (
+            "anthropic",
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "bedrock",
+            "custom",
+            "bedrock-us",
+            "anthropic/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        ),
+    ],
+)
+def test_pi_wire_model_keeps_a_gateway_answer_as_before(
+    provider, model, deployment, namespace, name, wire_model
+):
+    resolved = build_gateway_resolved_connection(
+        provider=provider,
+        model=model,
+        deployment=deployment,
+        namespace=namespace,
+        name=name,
+        **_GATEWAY_ROUTE,
+    )
+    assert _pi_wire_model(resolved) == wire_model
+
+
+def test_pi_wire_model_keeps_a_subscription_model_as_before():
+    resolved = ResolvedConnection(
+        provider="openai-codex",
+        model="gpt-5.5",
+        deployment="direct",
+        credential_mode="runtime_provided",
+        credentials=[],
+    )
+    assert _pi_wire_model(resolved) == "openai-codex/gpt-5.5"
 
 
 def test_request_to_wire_carries_the_hosted_subscription_block():

@@ -10,7 +10,13 @@
  * one place means a change to the /tools/call contract is a one-line edit, not several.
  */
 export type { ResolvedToolSpec, ToolCallbackContext } from "../protocol.ts";
+import type { Agent } from "undici";
+
 import type { GatewayCallContext } from "./gateway-policy.ts";
+import {
+  RunCredentialExpiredError,
+  isExpiredSignatureResponse,
+} from "./run-credential.ts";
 
 /** Per-tool budget (ms) for the /tools/call round-trip. Surfaced as a tool error on timeout. */
 export const TOOL_CALL_TIMEOUT_MS = Number(
@@ -22,6 +28,13 @@ export const WORKFLOW_TOOL_CALL_TIMEOUT_MS = Number(
 );
 /** Grace window added on the child relay wait so the runner's HTTP timeout settles and writes `.res.json` first. */
 export const WORKFLOW_RELAY_GRACE_MS = 5_000;
+
+/**
+ * The harness's limit for one tool call, in milliseconds. The API's session waits end inside it
+ * (`api/oss/src/core/tools/session_writes.py`), because a harness that gave up never reads a
+ * later answer.
+ */
+export const TOOL_CALL_BUDGET_HEADER = "x-agenta-tool-call-budget-ms";
 /** Permissive default when a resolved tool has no input schema. */
 export const EMPTY_OBJECT_SCHEMA = {
   type: "object",
@@ -190,6 +203,8 @@ export interface CallAgentaToolOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   runKind?: string;
+  /** The harness's own limit for this tool call, sent as `TOOL_CALL_BUDGET_HEADER`. */
+  toolCallBudgetMs?: number;
   /**
    * Private routing sent beside `data` for the two gateway call references (contracts section
    * 6): the provider, the integration, the selected connection, and the tool key. The runner
@@ -203,6 +218,35 @@ export interface CallAgentaToolOptions {
    * agent may not run. Deliberately not a general result hook — it never sees a success body.
    */
   sanitizeErrorContent?: (content: string) => string;
+}
+
+/**
+ * Node's `fetch` gives up when response headers take longer than undici's default
+ * `headersTimeout` (300 s), whatever the call's own signal allows. A reference tool waits up to
+ * 30 minutes for a child agent and the API sends no headers until the child answers, so a call
+ * whose budget is longer than that goes through a dispatcher with the transport limits off. The
+ * call's signal (its budget, combined with the turn's stop) is then the only limit. Shorter calls
+ * keep the global `fetch`.
+ */
+const UNDICI_DEFAULT_HEADERS_TIMEOUT_MS = 300_000;
+let longWait:
+  | Promise<{ dispatcher: Agent; fetch: typeof import("undici").fetch }>
+  | undefined;
+
+async function fetchForBudget(budgetMs: number): Promise<typeof fetch> {
+  if (budgetMs <= UNDICI_DEFAULT_HEADERS_TIMEOUT_MS) return fetch;
+  // Loaded on first use, so the Pi extension that bundles this module pays for undici only on a
+  // long call.
+  longWait ??= import("undici").then(({ Agent, fetch: undiciFetch }) => ({
+    dispatcher: new Agent({ headersTimeout: 0, bodyTimeout: 0 }),
+    fetch: undiciFetch,
+  }));
+  const { dispatcher, fetch: undiciFetch } = await longWait;
+  return ((input: string, init?: RequestInit) =>
+    undiciFetch(input, {
+      ...(init as Parameters<typeof undiciFetch>[1]),
+      dispatcher,
+    })) as unknown as typeof fetch;
 }
 
 export function callbackFetchTimeoutMs(
@@ -315,13 +359,18 @@ export async function callAgentaTool(
   };
   if (authorization) headers["authorization"] = authorization;
   if (options.runKind) headers["x-agenta-run-kind"] = options.runKind;
+  if (options.toolCallBudgetMs && options.toolCallBudgetMs > 0) {
+    headers[TOOL_CALL_BUDGET_HEADER] = String(
+      Math.floor(options.toolCallBudgetMs),
+    );
+  }
 
-  const timeoutSignal = AbortSignal.timeout(
-    callbackFetchTimeoutMs(options.timeoutMs, callRef),
-  );
-  const combined = options.signal
-    ? AbortSignal.any([options.signal, timeoutSignal])
-    : timeoutSignal;
+  const budgetMs = callbackFetchTimeoutMs(options.timeoutMs, callRef);
+  const timeoutSignal = AbortSignal.timeout(budgetMs);
+  const combined =
+    options.signal && typeof (AbortSignal as any).any === "function"
+      ? (AbortSignal as any).any([options.signal, timeoutSignal])
+      : timeoutSignal;
 
   const dbg = process.env.AGENTA_RUNNER_DEBUG_TOOLS ? console.error : undefined;
   dbg?.(
@@ -330,7 +379,9 @@ export async function callAgentaTool(
 
   let response: Response;
   try {
-    response = await fetch(endpoint, {
+    response = await (
+      await fetchForBudget(budgetMs)
+    )(endpoint, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -387,6 +438,9 @@ export async function callAgentaTool(
     console.error(
       `tool call ${callRef} returned HTTP ${response.status}: ${bodyText.slice(0, 500)}`,
     );
+    if (isExpiredSignatureResponse(response.status, bodyText)) {
+      throw new RunCredentialExpiredError();
+    }
     throw new Error(`tool call ${callRef} failed: HTTP ${response.status}`);
   }
 

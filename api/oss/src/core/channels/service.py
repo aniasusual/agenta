@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import secrets as token_secrets
@@ -31,8 +32,10 @@ from oss.src.core.channels.dtos import (
     ChannelGrantEdit,
     ChannelGrantEffect,
     ChannelGrantQuery,
+    ChannelInboundEvent,
     ChannelInboxEvent,
     ChannelInboxEventCreate,
+    ChannelInboxEventData,
     ChannelInboxTrigger,
     ChannelInboxTriggerCreate,
     ChannelKeyGrain,
@@ -71,13 +74,16 @@ from oss.src.core.channels.types import (
     ChannelConnectionNotFound,
     ChannelConnectionVerificationFailed,
     ChannelGrantRuleInvalid,
+    ChannelInboxEnqueueFailed,
     ChannelLocatorIncomplete,
+    ChannelNotSupported,
     ChannelsError,
     ChannelSetupFieldInvalid,
     ChannelSpaceNotFound,
     ChannelThreadNotFound,
 )
 from oss.src.core.channels import people
+from oss.src.core.channels.adapters.bridge.adapter import validate_bridge_delivery_url
 from oss.src.core.channels.utils import (
     compose_external_key,
     evaluate_grant_effect,
@@ -105,6 +111,8 @@ if TYPE_CHECKING:
 
 log = get_module_logger(__name__)
 
+_ENQUEUE_TIMEOUT_SECONDS = 5.0
+
 
 class ChannelsService:
     """Owns the channels domain: configuration, policy, routing, delivery."""
@@ -129,6 +137,10 @@ class ChannelsService:
         self.workflows_service = workflows_service
         # Refuses binding an agent whose model needs setup. Set at wiring.
         self.needs_setup_guard: Optional[Any] = None
+        # The `channels.inbox.dispatch` task. Set at wiring, because the inbox
+        # worker that registers it is built after this service. Without it an
+        # inbound event is stored and nothing is enqueued.
+        self.inbox_dispatch_task: Optional[Any] = None
 
     # --- principal invalidation ------------------------------------------------ #
     #
@@ -197,6 +209,9 @@ class ChannelsService:
         capabilities = await adapter.fetch_capabilities(connection=None)
 
         _check_setup_field_patterns(capabilities=capabilities, connection=connection)
+
+        if connection.channel == "bridge":
+            validate_bridge_delivery_url(connection.data)
 
         # Only we can issue a bridge credential -- no platform does. When the
         # caller supplied none, mint one here rather than leaving the
@@ -474,6 +489,9 @@ class ChannelsService:
 
         adapter = self.adapter_registry.get(connection.channel)
         capabilities = await adapter.fetch_capabilities(connection=None)
+
+        if connection.channel == "bridge":
+            validate_bridge_delivery_url(connection.data)
 
         discovered = await adapter.verify_connection(
             connection=connection,
@@ -760,6 +778,13 @@ class ChannelsService:
         )
         if existing is None:
             return None
+
+        if existing.channel == "bridge":
+            stored = existing.data if isinstance(existing.data, dict) else {}
+            edited = connection.data if isinstance(connection.data, dict) else {}
+            # Resending the stored URL (a rename, a deactivation) is not a change.
+            if edited.get("delivery_url") != stored.get("delivery_url"):
+                validate_bridge_delivery_url(connection.data)
 
         connection = _layer_connection_edit(existing=existing, edit=connection)
 
@@ -1162,6 +1187,7 @@ class ChannelsService:
         #
         connection_id: UUID,
         request_url: str,
+        identity: Optional[ChannelSetupIdentity] = None,
     ) -> ChannelSetup:
         """The declaration, plus the generated document. `instructions` and
         `fields` come straight off the capability declaration; `document` is
@@ -1180,6 +1206,7 @@ class ChannelsService:
         locator = data.get("connection_locator")
         document = await adapter.build_setup_document(
             request_url=request_url,
+            identity=identity,
             locator=locator if isinstance(locator, dict) else None,
         )
 
@@ -1739,8 +1766,11 @@ class ChannelsService:
         *,
         project_id: UUID,
         connection_id: UUID,
+        member_only: bool = False,
     ) -> List[ChannelSpaceCandidate]:
-        """Ask the adapter which places the app can see. Persists nothing."""
+        """Ask the adapter which places the app can see. Persists nothing.
+        `member_only` asks only for the places the bot is in, which skips
+        paging the whole workspace."""
 
         connection = await self.fetch_connection(
             project_id=project_id,
@@ -1750,7 +1780,14 @@ class ChannelsService:
             raise ChannelConnectionNotFound(connection_id=connection_id)
 
         adapter = self.adapter_registry.get(connection.channel)
-        candidates = await adapter.discover_spaces(connection=connection)
+        if member_only:
+            try:
+                candidates = await adapter.list_member_spaces(connection=connection)
+            except ChannelNotSupported:
+                # A platform that cannot list memberships (Telegram) lists what it sees.
+                candidates = await adapter.discover_spaces(connection=connection)
+        else:
+            candidates = await adapter.discover_spaces(connection=connection)
 
         configured = await self.channels_dao.query_spaces(
             project_id=project_id,
@@ -2196,6 +2233,16 @@ class ChannelsService:
             external_key=external_key,
         )
 
+    async def query_active_connections(
+        self,
+        *,
+        channel: str,
+    ) -> List[Tuple[UUID, ChannelConnection]]:
+        """Unscoped by necessity: the Discord socket loop serves every project.
+        Credentials are not resolved; read each one with `fetch_connection`."""
+
+        return await self.channels_dao.query_active_connections(channel=channel)
+
     async def record_inbox_event(
         self,
         *,
@@ -2208,6 +2255,54 @@ class ChannelsService:
             project_id=project_id,
             event=event,
         )
+
+    async def record_and_enqueue_inbox_event(
+        self,
+        *,
+        project_id: UUID,
+        connection_id: UUID,
+        channel: str,
+        inbound: ChannelInboundEvent,
+    ) -> None:
+        """Store the parsed event and enqueue its dispatch. Shared by the HTTP
+        ingress routes and the Discord socket loop. The enqueue runs even when
+        the row already exists, so a retried delivery recovers from an earlier
+        enqueue failure. Raises ChannelInboxEnqueueFailed when the enqueue
+        fails; the row stays stored."""
+
+        event = ChannelInboxEventCreate(
+            connection_id=connection_id,
+            external_id=inbound.external_id,
+            kind=inbound.kind,
+            origin=inbound.origin,
+            data=ChannelInboxEventData(
+                external_locator=inbound.external_locator,
+                processed=inbound.processed,
+                space_kind=inbound.space_kind,
+                addressed=inbound.addressed,
+            ),
+        )
+        await self.record_inbox_event(
+            project_id=project_id,
+            event=event,
+        )
+        if self.inbox_dispatch_task is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self.inbox_dispatch_task.kiq(
+                    project_id=str(project_id),
+                    connection_id=str(connection_id),
+                    channel=channel,
+                    external_id=inbound.external_id,
+                ),
+                timeout=_ENQUEUE_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            log.error("Failed to enqueue channel inbox event: %s", e)
+            raise ChannelInboxEnqueueFailed(
+                channel=channel, external_id=inbound.external_id
+            ) from e
 
     async def verify_signature(self, *, channel, headers, body) -> UUID:
         raise NotImplementedError
@@ -2289,6 +2384,8 @@ class ChannelsService:
                     connection_id=connection_id,
                     kind=event.data.space_kind or ChannelSpaceKind.GROUP,
                     external_key=space_key,
+                    # the platform's own name, when the event carries one
+                    name=(event.data.external_locator or {}).get("title"),
                     data=ChannelSpaceData(external_locator=event.data.external_locator),
                 ),
             )
@@ -2916,43 +3013,67 @@ class ChannelsService:
         connection_id: UUID,
         thread: ChannelThread,
         interaction_id: str,
+        approved: Optional[bool] = None,
+        answered_by: Optional[Dict[str, Any]] = None,
     ) -> None:
+        def skip(reason: str) -> None:
+            # Each early return is named, so a card left pending says why.
+            log.info(
+                "[CHANNELS] approval controls not dismissed thread=%s "
+                "interaction=%s: %s",
+                thread.id,
+                interaction_id,
+                reason,
+            )
+
         pending = thread.data.pending_choice
-        if (
-            pending is None
-            or pending.interaction_id != interaction_id
-            or pending.outbox_event_id is None
-        ):
-            return
+        if pending is None:
+            return skip("the thread has no pending choice")
+        if pending.interaction_id != interaction_id:
+            return skip(f"the pending choice is for {pending.interaction_id}")
+        if pending.outbox_event_id is None:
+            return skip("the pending choice names no outbox event")
         event = await self.channels_dao.fetch_outbox_event(
             project_id=project_id,
             event_id=pending.outbox_event_id,
         )
-        if (
-            event is None
-            or event.thread_id != thread.id
-            or event.connection_id != connection_id
-            or not event.data.external_locator
-        ):
-            return
+        if event is None:
+            return skip(f"outbox event {pending.outbox_event_id} not found")
+        if event.thread_id != thread.id or event.connection_id != connection_id:
+            return skip(
+                f"outbox event {event.id} belongs to thread {event.thread_id} "
+                f"and connection {event.connection_id}, not connection "
+                f"{connection_id}"
+            )
+        if not event.data.external_locator:
+            return skip(f"outbox event {event.id} has no receipt")
         content = (event.data.processed or {}).get("content") or []
         if not any(
             part.get("type") == "button"
             and str(part.get("value", "")).startswith(f"{interaction_id}:")
             for part in content
         ):
-            return
+            return skip(f"outbox event {event.id} has no button for it")
         connection = await self.fetch_connection(
             project_id=project_id,
             connection_id=connection_id,
         )
         if connection is None:
-            return
+            return skip(f"connection {connection_id} not found")
         adapter = self.adapter_registry.get(connection.channel)
         await adapter.dismiss_choices(
             connection=connection,
             external_locator=event.data.external_locator,
             content=content,
+            approved=approved,
+            answered_by=answered_by,
+        )
+        log.info(
+            "[CHANNELS] approval controls dismissed thread=%s interaction=%s "
+            "outbox_event=%s",
+            thread.id,
+            interaction_id,
+            event.id,
         )
 
     async def enqueue_output(self, *, project_id, thread_id, turn_id, items):
@@ -3044,7 +3165,10 @@ def _fill_connection_name_and_slug(
     if not connection.name:
         connection.name = (
             str(
-                discovered.get("team_name") or discovered.get("verified_name") or ""
+                discovered.get("team_name")
+                or discovered.get("verified_name")
+                or discovered.get("application_name")
+                or ""
             ).strip()
             or connection.channel.capitalize()
         )

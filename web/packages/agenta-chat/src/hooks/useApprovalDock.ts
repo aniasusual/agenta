@@ -8,10 +8,15 @@
 // supplies those around this hook's state.
 import {useCallback, useEffect, useMemo, useRef, useState} from "react"
 
+import {isApprovalNotPendingError} from "@agenta/entities/session"
+import {createT} from "@agenta/i18n"
+import chatMessagesCatalog from "@agenta/i18n/catalogs/chat.messages"
 import type {UIMessage} from "ai"
 
 import type {ApprovalSubmissionOutcome} from "../assets/serverOwnedApproval"
 import {getPendingApprovals, type PendingApproval} from "../model/approvals"
+
+const tNow = createT(chatMessagesCatalog)
 
 type ApprovalResponse = void | ApprovalSubmissionOutcome
 
@@ -148,9 +153,12 @@ export const useApprovalDock = ({
             setResolvingIds(null)
             forgetSettled(matching((result) => result.status === "rejected"))
             setErrorText(
-                failed.reason instanceof Error
-                    ? failed.reason.message
-                    : "Approval failed. Please try again.",
+                // No saved row to answer: the gate was never stored, and no refresh brings it back.
+                isApprovalNotPendingError(failed.reason)
+                    ? tNow("chat.messages.approvalLost")
+                    : failed.reason instanceof Error
+                      ? failed.reason.message
+                      : tNow("chat.messages.approvalFailed"),
             )
         },
         [forgetSettled],
@@ -215,6 +223,8 @@ export const useApprovalDock = ({
                 ? [await onRespondAll({ids, approved: false})]
                 : await Promise.all(ids.map((id) => onRespond({id, approved: false})))
         } catch (error) {
+            // No saved row to deny: the gate is already dead, and the message must still go out.
+            if (isApprovalNotPendingError(error)) return
             forgetSettled(ids)
             throw error
         }
@@ -222,7 +232,7 @@ export const useApprovalDock = ({
         if (outcomes.some((outcome) => outcome?.recoverable === true)) {
             forgetSettled(ids)
             setRecoverable(true)
-            throw new Error("The approval was answered, but the run didn't resume.")
+            throw new Error(tNow("chat.messages.approvalNotResumed"))
         }
     }, [onRespond, onRespondAll, forgetSettled])
 

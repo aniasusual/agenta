@@ -1,8 +1,9 @@
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from re import compile as re_compile
 from uuid import UUID
 from datetime import datetime, timezone
 import asyncio
+import hmac
 import traceback
 
 from pydantic import ValidationError
@@ -15,7 +16,7 @@ from jwt import encode, decode, DecodeError, ExpiredSignatureError, InvalidToken
 from supertokens_python.recipe.session.exceptions import TryRefreshTokenError
 from supertokens_python.asyncio import get_user as get_supertokens_user_by_id
 
-from oss.src.utils.env import env
+from oss.src.utils.env import env, is_unconfigured_key
 from oss.src.utils.logging import get_module_logger
 from oss.src.utils.caching import get_cache, set_cache
 from oss.src.utils.context import (
@@ -26,7 +27,6 @@ from oss.src.utils.context import (
     reset_auth_context,
 )
 
-from oss.src.utils.common import is_ee
 from oss.src.services import db_manager
 from oss.src.services import api_key_service
 from oss.src.utils.exceptions import (
@@ -36,6 +36,11 @@ from oss.src.utils.exceptions import (
 )
 
 from oss.src.core.auth.service import AuthService
+from oss.src.core.access.api_keys import (
+    API_KEY_STATE_NAMESPACE,
+    api_key_state_cache_key,
+    hashed_key_of_token,
+)
 from oss.src.core.access.context import (
     get_request_memo,
     reset_request_access,
@@ -161,6 +166,12 @@ _PUBLIC_ENDPOINTS = (
     "/api/channels/whatsapp/events/",
     "/preview/channels/whatsapp/events/",
     "/api/preview/channels/whatsapp/events/",
+    # Teams: the Bot Framework JWT, checked in the adapter, authorises each
+    # activity.
+    "/channels/teams/events/",
+    "/api/channels/teams/events/",
+    "/preview/channels/teams/events/",
+    "/api/preview/channels/teams/events/",
     "/channels/bridge/events/",
     "/api/channels/bridge/events/",
     "/preview/channels/bridge/events/",
@@ -198,6 +209,28 @@ _PUBLIC_ENDPOINTS = (
 )
 
 _ADMIN_ENDPOINT_IDENTIFIER = "/admin/"
+# The reads a signed-in person without an organization may make: their profile,
+# their (empty) project list, their (empty) organization list and the instance's
+# telemetry setting (not organization data). Sign-up skips the personal organization
+# when the instance is at its organization limit; with these the app can tell that
+# the person has no organization, show the invitation screen and accept an invitation.
+_ORGANIZATIONLESS_READ_PATHS = frozenset(
+    {
+        "/profile",
+        "/profile/",
+        "/api/profile",
+        "/projects",
+        "/projects/",
+        "/api/projects",
+        "/api/projects/",
+        "/organizations",
+        "/organizations/",
+        "/api/organizations",
+        "/api/organizations/",
+        "/instance/telemetry",
+        "/api/instance/telemetry",
+    }
+)
 _INVITE_ACCEPT_ENDPOINT_IDENTIFIER = "/invite/accept"
 _INVITATION_POLICY_ENDPOINT_IDENTIFIERS = (
     _INVITE_ACCEPT_ENDPOINT_IDENTIFIER,
@@ -210,6 +243,14 @@ _SECRET_EXP = 15 * 60  # 15 minutes
 # Signer and verifier can be different replicas with drifting clocks, and `iat` makes PyJWT
 # reject a token minted a moment "in the future". Tolerate that much drift on `iat` and `exp`.
 _SECRET_LEEWAY = 30  # seconds
+
+
+def _configured_secret_key() -> Optional[str]:
+    """Return the configured auth key, or None when unset or still the placeholder."""
+    if is_unconfigured_key(_SECRET_KEY):
+        return None
+    return _SECRET_KEY
+
 
 # A grant ADDS one capability to an otherwise general-purpose token, instead of
 # confining that token to a narrower use. The runtime's credential must stay
@@ -254,19 +295,39 @@ def request_is_platform_runtime(request: Request) -> bool:
     return request_has_grant(request, SECRET_RESOLVE_GRANT)
 
 
+# Routes a non-platform workflow service may call back with the invocation credential:
+# permission verification/refresh and OTLP trace export.
+_SERVICE_CALLBACK_PATHS = re_compile(
+    r"^(?:/api)?(?:/access/permissions/check|/otlp/v1/traces)/?$"
+)
+
+
 # An audience CONFINES a token to one set of routes, which is the opposite axis from a
 # grant: a grant widens a general-purpose credential, an audience narrows a purpose-built
-# one. The agent sandbox holds the only audience-bound credential today. It reaches the
-# gateway data plane and nothing else, so code running inside the sandbox cannot spend it
-# on the vault — which is the whole reason the gateway holds the provider key instead of
-# the sandbox.
+# one.
+#
+# "gateway": the agent sandbox's credential. It reaches the gateway data plane and nothing
+# else, so code running inside the sandbox cannot spend it on the vault. That is why the
+# gateway holds the provider key instead of the sandbox.
+#
+# "service-callback": the credential the API sends with an invoke to a workflow or
+# evaluator URL outside AGENTA_SERVICES_URL. That URL is tenant data, so whoever runs it
+# holds the token. It may only check its run permission and export traces, never act as
+# the run's user anywhere else.
 GATEWAY_TOKEN_AUDIENCE = "gateway"
-ALLOWED_SECRET_TOKEN_AUDIENCES = frozenset({GATEWAY_TOKEN_AUDIENCE})
+SERVICE_CALLBACK_TOKEN_AUDIENCE = "service-callback"
+ALLOWED_SECRET_TOKEN_AUDIENCES = frozenset(
+    {
+        GATEWAY_TOKEN_AUDIENCE,
+        SERVICE_CALLBACK_TOKEN_AUDIENCE,
+    }
+)
 
 # Where each audience may be spent. A general-purpose token (no audience) is unaffected;
 # an audience-bound one is refused everywhere its entry is silent about.
 _AUDIENCE_PATHS = {
     GATEWAY_TOKEN_AUDIENCE: _GATEWAY_DATA_PLANE,
+    SERVICE_CALLBACK_TOKEN_AUDIENCE: _SERVICE_CALLBACK_PATHS,
 }
 
 
@@ -544,18 +605,56 @@ def _build_request_access_from_state(request: Request) -> Optional[RequestAccess
             acting_user_id=UUID(str(user_id)),
             envelope=getattr(state, "run_envelope", None),
             run_accounts=getattr(state, "run_accounts", None) or (),
+            run_agent_id=run_agent_id_of_request(request),
+            run_session_id=run_session_id_of_request(request),
         )
     except (TypeError, ValueError, ValidationError):
         log.warning("[auth] request access could not be built", exc_info=True)
         return None
 
 
+def _run_agent_id_from_claim(value: Any) -> Optional[UUID]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("run_agent_id must be a string")
+    return UUID(value)
+
+
+def run_agent_id_of_request(request: Request) -> Optional[UUID]:
+    """The agent the presenting run credential executes (its `run_agent_id` claim). None
+    for every caller that is not an agent run, and for a credential minted before the
+    claim existed."""
+
+    value = getattr(request.state, "run_agent_id", None)
+    return value if isinstance(value, UUID) else None
+
+
+def _run_session_id_from_claim(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError("run_session_id must be a non-empty string")
+    return value
+
+
+def run_session_id_of_request(request: Request) -> Optional[str]:
+    """The session the presenting run credential runs in (its `run_session_id` claim).
+    None for every caller that is not an agent run, for a run the mint could not bind
+    to a session (`bind_run_session`), and for a credential minted before the claim
+    existed."""
+
+    value = getattr(request.state, "run_session_id", None)
+    return value if isinstance(value, str) and value else None
+
+
 def request_run_envelope(request: Request) -> Optional[RunEnvelope]:
     """The envelope a router stores or mints for work this request starts.
 
     Secret: the token's envelope, copied. Bearer: origin `web`, the user as sender.
-    ApiKey: origin `api`, the key id as origin id, no sender. `None` outside an
-    authenticated request. It is the only producer-side envelope source in routers."""
+    ApiKey: origin `api`, the key id as origin id; a personal key has its user as
+    sender, a service key none. `None` outside an authenticated request. It is the only
+    producer-side envelope source in routers."""
 
     state = request.state
     envelope = getattr(state, "run_envelope", None)
@@ -574,12 +673,19 @@ def request_run_envelope(request: Request) -> Optional[RunEnvelope]:
             sender=RunSender(user_id=UUID(str(state.user_id))),
         )
     if credential_kind == RequestCredentialKind.API_KEY:
+        api_key_id = getattr(state, "api_key_id", None)
+        sender = (
+            RunSender(user_id=authority.principal.id)
+            if authority.principal.kind == PrincipalKind.HUMAN
+            else None
+        )
         return RunEnvelope(
             authority=authority,
             context=RunContext(
                 origin=RunOrigin.API,
-                origin_id=str(authority.principal.id),
+                origin_id=str(api_key_id) if api_key_id else None,
             ),
+            sender=sender,
         )
     return None
 
@@ -721,10 +827,14 @@ async def verify_access_token(
     access_token: str,
 ):
     try:
-        if not _SECRET_KEY:
-            raise InternalServerErrorException()
+        expected = _configured_secret_key()
+        if not expected:
+            raise UnauthorizedException()
 
-        if access_token != _SECRET_KEY:
+        if not isinstance(access_token, str) or not hmac.compare_digest(
+            access_token.encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
             raise UnauthorizedException()
 
         request.state.admin = True
@@ -1073,7 +1183,20 @@ async def verify_bearer_token(
                 user_id=user_id,
             )
             if default_ref is None:
-                raise NoResultFound(f"No organization membership for user {user_id}")
+                if (
+                    request.method == "GET"
+                    and request.url.path in _ORGANIZATIONLESS_READ_PATHS
+                ):
+                    request.state.user_id = user_id
+                    request.state.user_email = user_email
+                    request.state.project_id = None
+                    request.state.workspace_id = None
+                    request.state.organization_id = None
+                    request.state.organization_name = None
+                    return
+                # Not cached: a cached denial would also refuse the two reads above.
+                _deny("membership", "no organization membership")
+                raise HTTPException(status_code=401, detail="Unauthorized")
 
             default = await db_manager.fetch_default_project(
                 organization_id=default_ref,
@@ -1272,49 +1395,69 @@ async def verify_bearer_token(
         raise UnauthorizedException() from exc
 
 
+def _api_key_expired(expires_at: Optional[str]) -> bool:
+    if not expires_at:
+        return False
+    try:
+        moment = datetime.fromisoformat(expires_at)
+    except (TypeError, ValueError):
+        return True
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment < datetime.now(timezone.utc)
+
+
+def _set_api_key_request_state(request: Request, state: dict) -> None:
+    request.state.user_id = state.get("user_id")
+    request.state.user_email = state.get("user_email")
+    request.state.project_id = state.get("project_id")
+    request.state.workspace_id = state.get("organization_id")
+    request.state.organization_id = state.get("organization_id")
+    request.state.organization_name = state.get("organization_name")
+    request.state.credentials = state.get("credentials")
+    request.state.api_key_id = state.get("api_key_id")
+    _set_principal_state(
+        request,
+        principal=_principal_from_state(state.get("principal")),
+        credential_kind=RequestCredentialKind.API_KEY,
+    )
+
+
 async def verify_apikey_token(
     request: Request,
     apikey_token: str,
 ):
+    """A personal key acts as its user: principal `(human, created_by_id)`. A service
+    key acts as its account: principal `(service_account, S)`, `user_id = S`, no email.
+    A legacy key (neither) acts as before: principal `(api_key, K)`, `user_id` its
+    creator.
+
+    The state is cached under the key's stored hash (`core.access.api_keys`), so a key
+    delete clears it: neither principal record goes away with the key."""
+
     try:
-        cache_key = {
-            "apikey_token": apikey_token,
-        }
+        hashed_key = hashed_key_of_token(apikey_token)
+        if hashed_key is None:
+            raise UnauthorizedException()
+        cache_key = api_key_state_cache_key(hashed_key)
 
         state = await get_cache(
-            namespace="verify_apikey_token",
+            namespace=API_KEY_STATE_NAMESPACE,
             key=cache_key,
         )
 
-        # A state cached by an older pod has no key id and principal: a miss.
         if (
             state is not None
             and not state.get("deny")
-            and (
-                not state.get("api_key_id")
-                or _principal_from_state(state.get("principal")) is None
-            )
+            and _principal_from_state(state.get("principal")) is None
         ):
             state = None
 
         if state is not None:
-            if state.get("deny"):
+            if state.get("deny") or _api_key_expired(state.get("expires_at")):
                 raise UnauthorizedException()
 
-            request.state.user_id = state.get("user_id")
-            request.state.user_email = state.get("user_email")
-            request.state.project_id = state.get("project_id")
-            request.state.workspace_id = state.get("organization_id")
-            request.state.organization_id = state.get("organization_id")
-            request.state.organization_name = state.get("organization_name")
-            request.state.credentials = state.get("credentials")
-            request.state.api_key_id = state.get("api_key_id")
-            _set_principal_state(
-                request,
-                principal=_principal_from_state(state.get("principal")),
-                credential_kind=RequestCredentialKind.API_KEY,
-            )
-
+            _set_api_key_request_state(request, state)
             return
 
         api_key_obj = await api_key_service.use_api_key(
@@ -1323,7 +1466,7 @@ async def verify_apikey_token(
 
         if not api_key_obj:
             await set_cache(
-                namespace="verify_apikey_token",
+                namespace=API_KEY_STATE_NAMESPACE,
                 key=cache_key,
                 value={"deny": True},
             )
@@ -1334,17 +1477,19 @@ async def verify_apikey_token(
             project_id=str(api_key_obj.project_id),
         )
 
-        user_id = str(api_key_obj.created_by_id)
-        user_email = api_key_obj.user.email
+        principal = api_key_service.principal_of_api_key(api_key_obj)
+        if principal.kind == PrincipalKind.SERVICE_ACCOUNT:
+            user_id = str(principal.id)
+            user_email = None
+        else:
+            user_id = str(api_key_obj.created_by_id)
+            # A personal or legacy key whose creator is not a user keeps failing
+            # here, with nothing cached, as before.
+            user_email = api_key_obj.user.email
         project_id = str(api_key_obj.project_id)
         organization_id = str(apikey_project_db.organization_id)
-        organization_name = None
-        if is_ee():
-            organization_name = apikey_project_db.organization.name
-
-        # After the `user.email` read above, so a key whose creator is not a user
-        # keeps failing at the same place as before, with nothing cached.
-        api_key_id = str(api_key_obj.id)
+        organization_name = apikey_project_db.organization.name
+        expires_at = getattr(api_key_obj, "expiration_date", None)
 
         state = {
             "user_id": user_id,
@@ -1355,39 +1500,36 @@ async def verify_apikey_token(
             "organization_id": organization_id,
             "organization_name": organization_name,
             "credentials": f"{_APIKEY_TOKEN_PREFIX}{apikey_token}",
-            "api_key_id": api_key_id,
-            "principal": {"kind": PrincipalKind.API_KEY.value, "id": api_key_id},
+            "api_key_id": str(api_key_obj.id),
+            "principal": {"kind": principal.kind.value, "id": str(principal.id)},
+            "expires_at": expires_at.isoformat() if expires_at else None,
         }
 
         await set_cache(
-            namespace="verify_apikey_token",
+            namespace=API_KEY_STATE_NAMESPACE,
             key=cache_key,
             value=state,
         )
 
-        request.state.user_id = state.get("user_id")
-        request.state.user_email = state.get("user_email")
-        request.state.project_id = state.get("project_id")
-        request.state.workspace_id = state.get("organization_id")
-        request.state.organization_id = state.get("organization_id")
-        request.state.organization_name = state.get("organization_name")
-        request.state.credentials = state.get("credentials")
-        request.state.api_key_id = api_key_id
-        _set_principal_state(
-            request,
-            principal=PrincipalRef(kind=PrincipalKind.API_KEY, id=UUID(api_key_id)),
-            credential_kind=RequestCredentialKind.API_KEY,
-        )
-        # The key row was just read (with its creator): its principal record goes into
-        # the request memo, so a cold decision of this request does not read
-        # `api_keys` again. The same fields as `PrincipalsDAO` maps.
-        request.state.principal_record = PrincipalRecord(
-            principal=PrincipalRef(kind=PrincipalKind.API_KEY, id=UUID(api_key_id)),
-            project_id=api_key_obj.project_id,
-            acting_user_id=api_key_obj.created_by_id,
-            is_active=api_key_obj.created_by_id is not None,
-            expires_at=getattr(api_key_obj, "expiration_date", None),
-        )
+        _set_api_key_request_state(request, state)
+        if principal.kind == PrincipalKind.HUMAN:
+            # The creator's row was just read: its principal record goes into the
+            # request memo, so a cold decision of this request does not read `users`
+            # again. The same fields as `PrincipalsDAO` maps.
+            request.state.principal_record = PrincipalRecord(
+                principal=principal,
+                project_id=None,
+                acting_user_id=principal.id,
+                is_active=True,
+            )
+        elif principal.kind == PrincipalKind.API_KEY:
+            request.state.principal_record = PrincipalRecord(
+                principal=principal,
+                project_id=api_key_obj.project_id,
+                acting_user_id=api_key_obj.created_by_id,
+                is_active=api_key_obj.created_by_id is not None,
+                expires_at=expires_at,
+            )
 
     except Exception as exc:
         log.error(exc)
@@ -1402,12 +1544,13 @@ async def verify_secret_token(
     secret_token: str,
 ):
     try:
-        if not _SECRET_KEY:
-            raise InternalServerErrorException()
+        secret_key = _configured_secret_key()
+        if not secret_key:
+            raise UnauthorizedException()
 
         auth_context = decode(
             jwt=secret_token,
-            key=_SECRET_KEY,
+            key=secret_key,
             algorithms=["HS256"],
             leeway=_SECRET_LEEWAY,
             # The audience decides which routes accept the token, so this middleware
@@ -1492,6 +1635,18 @@ async def verify_secret_token(
             )
         except InvalidRunClaims as exc:
             raise DecodeError("Secret token carries invalid run accounts.") from exc
+        try:
+            request.state.run_agent_id = _run_agent_id_from_claim(
+                auth_context.get("run_agent_id")
+            )
+        except ValueError as exc:
+            raise DecodeError("Secret token carries an invalid run agent.") from exc
+        try:
+            request.state.run_session_id = _run_session_id_from_claim(
+                auth_context.get("run_session_id")
+            )
+        except ValueError as exc:
+            raise DecodeError("Secret token carries an invalid run session.") from exc
         request.state.gateway_platform_run = (
             audience == GATEWAY_TOKEN_AUDIENCE
             and auth_context.get("gateway_platform_run") is True
@@ -1588,11 +1743,21 @@ async def sign_secret_token(
     *,
     envelope: RunEnvelope,
     run_accounts: Optional[List[dict]] = None,
+    run_agent_id: Optional[UUID] = None,
+    run_session_id: Optional[str] = None,
 ):
     """Mint a secret token. `expires_in` overrides the default lifetime, in seconds.
 
     `run_accounts` is the run's `run_accounts` claim (the ready accounts of its "user"
     items, by id), written only when set. It is not an envelope claim.
+
+    `run_agent_id` is the run's `run_agent_id` claim: the agent the run executes, as
+    the invoke resolved it. Written only when set; `run_agent_id_of_request` reads it.
+
+    `run_session_id` is the run's `run_session_id` claim: the session the run belongs
+    to. Pass only the value `bind_run_session` returned, or the claim of the run
+    credential being renewed. Written only when set; `run_session_id_of_request` reads
+    it.
 
     `envelope` is required: every run credential carries its principal, authority and
     run context as claims (`principal`, `restrictions`, `authority`, `run`, `sender`,
@@ -1624,7 +1789,8 @@ async def sign_secret_token(
         raise ValueError("The run envelope names another organization or project.")
 
     try:
-        if not _SECRET_KEY:
+        secret_key = _configured_secret_key()
+        if not secret_key:
             raise InternalServerErrorException()
 
         _issued_at = int(datetime.now(timezone.utc).timestamp())
@@ -1669,11 +1835,17 @@ async def sign_secret_token(
         if run_accounts:
             auth_context["run_accounts"] = list(run_accounts)
 
+        if run_agent_id is not None:
+            auth_context["run_agent_id"] = str(run_agent_id)
+
+        if run_session_id is not None:
+            auth_context["run_session_id"] = run_session_id
+
         auth_context.update(envelope_to_claims(envelope=envelope))
 
         secret_token = encode(
             payload=auth_context,
-            key=_SECRET_KEY,
+            key=secret_key,
             algorithm="HS256",
         )
 
@@ -1694,9 +1866,6 @@ async def _check_organization_policy(request: Request):
     - Admin endpoints (using ACCESS_TOKEN)
     - Invitation-related routes to allow users to accept invitations
     """
-    if not is_ee():
-        return
-
     if hasattr(request.state, "admin") and request.state.admin:
         return
 
@@ -1711,7 +1880,8 @@ async def _check_organization_policy(request: Request):
     # This prevents SSO logins from being blocked by the default org policy
     # before the frontend can redirect to the intended SSO org.
     if (
-        request.url.path in {"/api/profile", "/api/organizations"}
+        request.url.path
+        in {"/api/profile", "/api/organizations", "/api/instance/telemetry"}
         or request.url.path.startswith("/api/projects")
         or request.url.path.startswith("/api/organizations/")
     ):

@@ -121,6 +121,7 @@ export {
     invalidateWorkflowsListCache,
     invalidateWorkflowCache,
     invalidateAgentCommittedRevisionCache,
+    revalidateAgentRevisionReads,
     seedCreatedWorkflowCache,
     // ListQueryState wrappers (for selection adapters and relations)
     workflowVariantsListQueryStateAtomFamily,
@@ -341,5 +342,7 @@ export {
     ensureEnabledSandbox,
     type AgentCreationPrefs,
 } from "./agentCreationPrefs"
+
+export {DEFAULT_AGENT_TOOLS, isDefaultAgentTool} from "./defaultAgentTools"
 
 export {agentRosterSearchAtom, matchesAgentQuery} from "./agentRoster"

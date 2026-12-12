@@ -1,0 +1,16 @@
+{
+    "archiveAgent": "Archivar agente",
+    "builder": "Builder",
+    "configuration": "Configuración",
+    "exportAgent": "Exportar agente",
+    "files": "Archivos",
+    "history": "Historial",
+    "loadFailed": "No se pudieron cargar las sesiones",
+    "newSession": "Nueva sesión",
+    "noSessions": "Aún no hay sesiones con este agente.",
+    "rename": "Cambiar nombre",
+    "retry": "Reintentar",
+    "sessions": "Sesiones",
+    "shareConversation": "Compartir la conversación",
+    "untitledSession": "Sesión sin título"
+}

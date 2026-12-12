@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 
-import type { AgentRunRequest } from "../../protocol.ts";
+import { spanTurnId, type AgentRunRequest } from "../../protocol.ts";
 import {
   modelEnvironmentSecretValues,
   sandboxVisibleSecretValues,
@@ -141,7 +141,8 @@ function piTracePort(options: {
     const control: PiTurnTraceControl = {
       version: PI_TRACE_CONTROL_VERSION,
       channelId,
-      turnId: request.turnId?.trim() || undefined,
+      // The session turn: on an approval resume it differs from the execution's `turnId`.
+      sessionTurnId: spanTurnId(request),
       sessionId: env.sessionId || undefined,
       propagation: {
         traceparent: request.context?.propagation?.traceparent,
@@ -155,6 +156,8 @@ function piTracePort(options: {
       ...(servedByCustomConnection(request.modelConnection)
         ? { customConnection: true }
         : {}),
+      ...(env.model ? { selectedModel: env.model } : {}),
+      ...(env.modelSubstituted ? { modelSubstituted: true } : {}),
       // Only secret values visible inside the sandbox cross this boundary. Approved public
       // model configuration and the runner OTLP authorization never enter the control file.
       redaction: {

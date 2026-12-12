@@ -15,6 +15,7 @@ import {ChannelsClient} from "@agentaai/api-client/resources/channels"
 import {EvaluationsClient} from "@agentaai/api-client/resources/evaluations"
 import {EventsClient} from "@agentaai/api-client/resources/events"
 import {FoldersClient} from "@agentaai/api-client/resources/folders"
+import {GatewayClient} from "@agentaai/api-client/resources/gateway"
 import {GatewayMcpClient} from "@agentaai/api-client/resources/gatewayMcp"
 import {KeysClient} from "@agentaai/api-client/resources/keys"
 import {MountsClient} from "@agentaai/api-client/resources/mounts"
@@ -22,6 +23,7 @@ import {OrganizationsClient} from "@agentaai/api-client/resources/organizations"
 import {ProjectsClient} from "@agentaai/api-client/resources/projects"
 import {QueriesClient} from "@agentaai/api-client/resources/queries"
 import {SecretsClient} from "@agentaai/api-client/resources/secrets"
+import {ServiceAccountsClient} from "@agentaai/api-client/resources/serviceAccounts"
 import {SessionsClient} from "@agentaai/api-client/resources/sessions"
 import {SharingClient} from "@agentaai/api-client/resources/sharing"
 import {SkillsClient} from "@agentaai/api-client/resources/skills"
@@ -82,6 +84,11 @@ export function getSecretsClient(): SecretsClient {
 let _keys: KeysClient | undefined
 export function getKeysClient(): KeysClient {
     return (_keys ??= new KeysClient(buildClientOptions()))
+}
+
+let _serviceAccounts: ServiceAccountsClient | undefined
+export function getServiceAccountsClient(): ServiceAccountsClient {
+    return (_serviceAccounts ??= new ServiceAccountsClient(buildClientOptions()))
 }
 
 let _users: UsersClient | undefined
@@ -186,6 +193,11 @@ export function getSharingClient(): SharingClient {
 let _accountChoices: AccountChoicesClient | undefined
 export function getAccountChoicesClient(): AccountChoicesClient {
     return (_accountChoices ??= new AccountChoicesClient(buildClientOptions()))
+}
+
+let _gateway: GatewayClient | undefined
+export function getGatewayClient(): GatewayClient {
+    return (_gateway ??= new GatewayClient(buildClientOptions()))
 }
 
 let _gatewayMcp: GatewayMcpClient | undefined

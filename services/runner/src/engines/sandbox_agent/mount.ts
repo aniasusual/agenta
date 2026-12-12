@@ -49,6 +49,8 @@ export interface MountCredentials {
    * then parks only if the run context supplied a scope, and refuses to park when neither does.
    */
   projectId?: string;
+  /** The mount's id, from the sign response's `mount` object. */
+  mountId?: string;
 }
 
 export interface SignMountDeps {
@@ -229,6 +231,8 @@ export interface GeesefsOptions {
    * read for good, and the reader cannot be killed.
    */
   readRetryAttempts?: number;
+  /** Mount read-only (`-o ro`): a write fails at once instead of being refused by the store later. */
+  readOnly?: boolean;
 }
 
 /**
@@ -263,8 +267,14 @@ function geesefsArgs(
     // -f keeps geesefs foreground as a tracked child locally (a detached daemon dies under
     // write-heavy load -> ENOTCONN); remote it must detach, else the blocking RPC times out.
     ...(foreground ? ["-f"] : []),
+    // Remote only: the sandbox snapshot ships fuse 2, whose fusermount refuses a mountpoint that
+    // holds files. A turn whose mount failed leaves the runner's own files (CLAUDE.md, drive links)
+    // in the bare folder, and without this option every later mount on that sandbox fails too.
+    // fuse 3 dropped the option, so this goes if the snapshot moves to fuse 3.
+    ...(foreground ? [] : ["-o", "nonempty"]),
     "-o",
     "allow_other",
+    ...(options.readOnly ? ["-o", "ro"] : []),
     `${creds.bucket}:${creds.prefix}`,
     cwd,
   ];
@@ -735,7 +745,7 @@ export interface SandboxExec {
     env?: Record<string, string>;
     timeoutMs?: number;
   }) => Promise<
-    { exitCode?: number; stderr?: unknown; result?: unknown } | undefined
+    { exitCode?: number; stdout?: unknown; stderr?: unknown; result?: unknown } | undefined
   >;
 }
 
@@ -758,6 +768,16 @@ export interface MountStorageRemoteDeps {
 /** Exit code of the remote mount script when the mount did not serve I/O in time. */
 export const REMOTE_MOUNT_NOT_ALIVE_EXIT = 11;
 
+/**
+ * The FUSE device every geesefs mount needs. Some Daytona machines restart a stopped sandbox
+ * without it (a new sandbox on the same machine has it), and the sandbox user cannot create it,
+ * so no mount can work in that sandbox.
+ */
+const FUSE_DEVICE = "/dev/fuse";
+
+/** A shell test that holds when the sandbox has the FUSE device. */
+export const FUSE_DEVICE_TEST = `[ -c ${FUSE_DEVICE} ]`;
+
 /** The geesefs log of one remote mount. Mounts run at the same time, so each has its own. */
 export function remoteMountLogFile(cwd: string): string {
   return `/tmp/geesefs-mount${cwd.replace(/[^A-Za-z0-9._-]+/g, "_")}.log`;
@@ -767,6 +787,7 @@ export function remoteMountLogFile(cwd: string): string {
  * The whole remote mount as ONE `sh` script, so a mount costs one round trip to the sandbox
  * instead of four or more (detach, mkdir, start, then one exec per alive probe):
  *
+ * 0. Stop at once when the sandbox has no FUSE device (see `FUSE_DEVICE`).
  * 1. Detach whatever is at `cwd` (a reattached sandbox can hold a mount with expired credentials).
  * 2. `mkdir -p` the mountpoint.
  * 3. Start geesefs in the background, its output to `logFile`, so it does not hold the exec open.
@@ -783,11 +804,14 @@ export function remoteMountScript(
   geesefsArgs: string[],
   logFile: string,
   aliveSeconds: number,
+  // Tests pass another device file, since a test host may have no FUSE device.
+  fuseDevice = FUSE_DEVICE,
 ): string {
   const q = shellQuote;
   return [
     `cwd=${q(cwd)}`,
     `log=${q(logFile)}`,
+    `[ -c ${q(fuseDevice)} ] || { echo "the sandbox has no FUSE device (${fuseDevice})"; exit ${REMOTE_MOUNT_NOT_ALIVE_EXIT}; }`,
     `fusermount -u "$cwd" 2>/dev/null || umount -l "$cwd" 2>/dev/null || true`,
     `mkdir -p "$cwd"`,
     `geesefs --log-file "$log" ${geesefsArgs.map(q).join(" ")} >>"$log" 2>&1 &`,
@@ -878,7 +902,7 @@ export async function mountStorageRemote(
       if (res?.exitCode === REMOTE_MOUNT_NOT_ALIVE_EXIT) {
         log(
           `remote mount not alive ${creds.bucket}:${creds.prefix} -> ${cwd}` +
-            `; geesefs: ${String(res?.result ?? res?.stderr ?? "").slice(-400)}`,
+            `; geesefs: ${String(res?.result ?? res?.stdout ?? res?.stderr ?? "").slice(-400)}`,
         );
       } else {
         log(
@@ -917,10 +941,16 @@ export interface MountHarnessSessionDirsDeps {
   signSessionMountCredentials?: typeof signSessionMountCredentials;
   mountStorageRemote?: typeof mountStorageRemote;
   signal?: AbortSignal;
+  /**
+   * The sandbox's endpoint for each dir's own credentials, when the caller has no session cwd
+   * mount to take it from; null skips the dir. Used instead of `tunnelEndpoint` when set.
+   */
+  endpointFor?: (creds: MountCredentials) => Promise<string | undefined | null>;
 }
 
 /**
- * Sign and mount every durable session-scoped dir a harness needs, INSIDE a remote sandbox.
+ * Sign and mount every durable session-scoped dir a harness needs, INSIDE a remote sandbox, and
+ * return the credential expiry of each one mounted.
  * Local runs call none of this: `~/.claude` there is the runner container's own disk (see
  * module doc), so this function is Daytona/remote-only by construction (it always mounts
  * INSIDE the given sandbox, mirroring `mountStorageRemote`). Each dir is its own sign call +
@@ -934,8 +964,9 @@ export async function mountHarnessSessionDirs(
   // Tunnel URL for an in-network store; undefined for a public store (uses `creds.endpoint`).
   tunnelEndpoint: string | undefined,
   deps: MountHarnessSessionDirsDeps,
-): Promise<void> {
-  if (dirs.length === 0) return;
+): Promise<Array<string | undefined>> {
+  const expiries: Array<string | undefined> = [];
+  if (dirs.length === 0) return expiries;
   const log = deps.log ?? defaultLog;
   const signMount =
     deps.signSessionMountCredentials ?? signSessionMountCredentials;
@@ -961,10 +992,16 @@ export async function mountHarnessSessionDirs(
       );
       continue;
     }
-    await mountRemote(sandbox, dir.path, creds, {
-      endpoint: tunnelEndpoint,
-      log,
-      signal: deps.signal,
-    });
+    const endpoint = deps.endpointFor ? await deps.endpointFor(creds) : tunnelEndpoint;
+    if (endpoint === null) continue;
+    if (
+      await mountRemote(sandbox, dir.path, creds, {
+        endpoint,
+        log,
+        signal: deps.signal,
+      })
+    )
+      expiries.push(creds.expiresAt);
   }
+  return expiries;
 }

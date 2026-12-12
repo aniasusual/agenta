@@ -1,9 +1,16 @@
-"""The static workflow catalogue: code-defined, read-only static workflows.
+"""The static workflow catalogue: code-defined static workflows.
 
 Agenta ships its own managed workflows to every project without per-project seeding or a
-migration. They are served from
-this catalogue under a reserved ``__ag__*`` slug namespace, never the database, and carry
-``flags.is_static=True`` (slug-derived) so clients and the frontend treat them as read-only.
+migration. Their code version is served from this catalogue under a reserved ``__ag__*`` slug
+namespace, never the database, and they carry
+``flags.is_static=True`` (slug-derived) so clients and the frontend recognize them. A client
+changes only the editable fields of an entry that lists them (below); every other part is
+read-only.
+
+An entry may list ``editable`` paths. A project may commit those fields for itself; the server
+stores them in the project's workflow tables under the entry's fixed ids, and every read puts
+them on top of the code version. Everything else in the entry stays code-defined. For such an
+entry a version is the project's commit, as for any agent, not a catalogue version.
 
 The catalogue is the concrete :class:`StaticWorkflowProvider`. It holds, per reserved slug, a
 ``latest`` version pointer and a map of immutable versions. An artifact-level lookup (no version)
@@ -11,10 +18,11 @@ resolves to ``latest``; a revision-level lookup with a version pins that immutab
 an entry (or adding a ``vN+1``) ships with the release and updates every project at once.
 
 Trust comes from the platform authoring the content in code: the reserved namespace guarantees a
-user cannot author or shadow it, and resolution never falls through to Postgres.
+user cannot author or shadow it, and the code version never comes from Postgres. Only the
+values of an entry's editable fields are read from the project's tables.
 """
 
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from uuid import UUID, uuid5, NAMESPACE_DNS
 
 from agenta.sdk.agents.adapters.agenta_builtins import (
@@ -51,12 +59,21 @@ from oss.src.core.workflows.build_kit import (
     build_agent_template_overlay,
     build_kit_op_access,
 )
+from oss.src.core.workflows.builder_agent import (
+    BUILDER_AGENT_SLUG,
+    builder_agent_revision,
+)
 from oss.src.core.workflows.dtos import (
     WorkflowRevision,
     WorkflowRevisionData,
     WorkflowRevisionFlags,
 )
 from oss.src.core.workflows.interfaces import StaticWorkflowProvider
+from oss.src.core.workflows.static_editable import (
+    MERGE_MODES,
+    MergeMode,
+    check_code_items,
+)
 from oss.src.core.workflows.types import (
     STATIC_SLUG_PREFIX,
     is_static_workflow_slug,
@@ -193,6 +210,11 @@ def _client_tool_revision() -> WorkflowRevision:
     )
 
 
+def request_connection_tool() -> Dict[str, Any]:
+    """The `request_connection` client tool entry, for an agent that lists it inline."""
+    return _client_tool_revision().data.parameters["tool"]
+
+
 def _request_secret_revision() -> WorkflowRevision:
     return WorkflowRevision(
         name="Request secret",
@@ -210,7 +232,10 @@ def _request_secret_revision() -> WorkflowRevision:
                         "for the value. Never ask the user to paste a credential into "
                         "chat, and never inspect or print the value of a configured "
                         "credential. Choose `name` and `env_var` yourself: the user can "
-                        "change both in the setup, so do not ask for them first. If the "
+                        "change both in the setup, so do not ask for them first. If a "
+                        "service refuses a saved value (expired, revoked, or wrong), call "
+                        "this tool with the same `env_var` and `rejected: true` so the user "
+                        "can enter a new value. If the "
                         "user cancels the setup, stop the affected "
                         "operation and do not ask for that secret again unless the user "
                         "asks to retry."
@@ -230,6 +255,12 @@ def _request_secret_revision() -> WorkflowRevision:
                                 "type": "string",
                                 "description": "Why the credential is required.",
                             },
+                            "rejected": {
+                                "type": "boolean",
+                                "description": (
+                                    "True when a service refused the saved value."
+                                ),
+                            },
                         },
                         "required": ["name", "env_var", "reason"],
                         "additionalProperties": False,
@@ -241,7 +272,42 @@ def _request_secret_revision() -> WorkflowRevision:
     )
 
 
+def request_secret_tool(*, with_agent: bool) -> Dict[str, Any]:
+    """The `request_secret` client tool entry, for an agent that lists it inline. With
+    `with_agent`, the call names the agent that gets the secret (the builder's form);
+    without it, the secret goes to the agent of the chat, as the embeddable entry says."""
+    # A new dict on each call, so the changes below never reach the embeddable entry.
+    tool = _request_secret_revision().data.parameters["tool"]
+    if not with_agent:
+        return tool
+    tool["description"] = (
+        "Ask the person to configure a custom secret for one of the agents you build, in "
+        "a card. Name that agent in `agent`; the secret is saved for it, not for you. "
+        + tool["description"]
+    )
+    schema = tool["input_schema"]
+    schema["properties"] = {
+        "agent": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": (
+                "The agent's `slug` or `id`, as `list_agents` returns it. The secret is "
+                "saved for that agent."
+            ),
+        },
+        **schema["properties"],
+    }
+    schema["required"] = ["agent", *schema["required"]]
+    return tool
+
+
 REQUEST_INPUT_TOOL_NAME = "request_input"
+
+
+def request_input_tool() -> Dict[str, Any]:
+    """The `request_input` client tool entry, for an agent that lists it inline."""
+    return _request_input_revision().data.parameters["tool"]
 
 
 def _request_input_revision() -> WorkflowRevision:
@@ -284,9 +350,9 @@ def _request_input_revision() -> WorkflowRevision:
                         "'multiline' for any long or free-form text field (notes, a "
                         "description, a message body) and 'cron' for a recurring schedule "
                         "(renders a friendly schedule builder; the value is a 5-field cron "
-                        'expression). For a form with SEVERAL questions, set "x-ag-stepper": true on '
-                        "requestedSchema to present one question at a time with a final "
-                        "review step. NEVER request secrets "
+                        "expression). A form with SEVERAL questions shows them all on one "
+                        'screen. Set "x-ag-stepper": true on requestedSchema only to present '
+                        "one question at a time with a final review step. NEVER request secrets "
                         "(passwords, API keys, tokens), and never ask about one through a form "
                         "(its name, env var, or purpose). For a connected account use "
                         "request_connection; for a custom secret use request_secret when a "
@@ -303,7 +369,11 @@ def _request_input_revision() -> WorkflowRevision:
                                 "description": "What you need and why, in one or two sentences shown above the form.",
                             },
                             "requestedSchema": {
-                                "type": "object",
+                                # Some models send the object as a JSON string. The harness
+                                # checks this schema before the call reaches the chat, so it
+                                # admits a string; the chat parses it and refuses a string that
+                                # is not a JSON object.
+                                "type": ["object", "string"],
                                 "description": "Flat JSON Schema (type 'object', primitive top-level properties only) describing the fields to collect.",
                             },
                         },
@@ -406,6 +476,25 @@ _STATIC_WORKFLOWS: Dict[str, Dict[str, Any]] = {
         "latest": "v1",
         "versions": {"v1": _agenta_tools_revision},
     },
+    BUILDER_AGENT_SLUG: {
+        "kind": "agent",
+        "embeddable": False,
+        # The fields a project may commit for itself, each with its merge mode (see
+        # `static_editable`); the rest stays in code. Paths start at the root of revision
+        # `data`. Not `harness.permissions`: those rules decide which builder tools may run.
+        # Secrets still need `EDIT_SECRET` on the commit.
+        "editable": {
+            "parameters.agent.llm": "replace",
+            "parameters.agent.harness.kind": "replace",
+            "parameters.agent.tools": "extend",
+            "parameters.agent.tools.agenta_tools.tools": "override",
+            "parameters.agent.mcps": "extend",
+            "parameters.agent.skills": "extend",
+            "parameters.agent.sandbox.credentials": "extend",
+        },
+        "latest": "v1",
+        "versions": {"v1": builder_agent_revision},
+    },
     AGENTA_APPS_SLUG: {
         "kind": "skill",
         "embeddable": True,
@@ -434,6 +523,16 @@ def _artifact_uuid(*, slug: str) -> UUID:
     return uuid5(_STATIC_NAMESPACE_UUID, f"artifact:{slug}")
 
 
+# The builder's artifact id: what the `run_agent_id` claim of a builder run holds.
+BUILDER_AGENT_ID = _artifact_uuid(slug=BUILDER_AGENT_SLUG)
+
+
+def is_builder_agent(agent_id: Optional[UUID]) -> bool:
+    """The one predicate that names the builder, read from its reserved static catalog
+    identity. The session tools give it a wider scope than any other agent."""
+    return agent_id is not None and agent_id == BUILDER_AGENT_ID
+
+
 def _variant_uuid(*, slug: str) -> UUID:
     return uuid5(_STATIC_NAMESPACE_UUID, f"variant:{slug}")
 
@@ -444,7 +543,8 @@ def _revision_uuid(*, slug: str, version: str) -> UUID:
 
 
 class StaticWorkflowCatalog(StaticWorkflowProvider):
-    """Code-defined, read-only catalogue of static workflows keyed by reserved slug."""
+    """Code-defined catalogue of static workflows keyed by reserved slug. An entry is
+    read-only unless it maps ``editable`` paths to merge modes."""
 
     def __init__(
         self,
@@ -452,6 +552,7 @@ class StaticWorkflowCatalog(StaticWorkflowProvider):
         catalog: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         self._catalog = catalog if catalog is not None else _STATIC_WORKFLOWS
+        self._checked_versions: Set[Tuple[str, str]] = set()
         self._validate_catalog()
         self._index_by_id = self._build_id_index()
 
@@ -487,6 +588,7 @@ class StaticWorkflowCatalog(StaticWorkflowProvider):
                     f"Static workflow {slug!r} latest version {latest!r} is not in versions "
                     f"{sorted(versions)}."
                 )
+            self._validate_editable(slug=slug, editable=entry.get("editable"))
             for version, revision in versions.items():
                 if callable(revision):
                     continue
@@ -499,6 +601,69 @@ class StaticWorkflowCatalog(StaticWorkflowProvider):
                         f"Static workflow {slug!r} version {version!r} must be a "
                         f"WorkflowRevision with data.uri."
                     )
+
+    @staticmethod
+    def _validate_editable(*, slug: str, editable: Any) -> None:
+        """An ``editable`` map holds distinct dotted paths under ``parameters``, each with a
+        merge mode. No path sits inside another (a commit could then write one through the
+        other), except an ``override`` path inside an item of an ``extend`` list. The code
+        items of the ``extend`` lists are checked when a version is first built."""
+        if editable is None:
+            return
+        if not isinstance(editable, dict) or not editable:
+            raise ValueError(
+                f"Static workflow {slug!r} editable must be a non-empty map of paths."
+            )
+        paths = {}
+        for path, mode in editable.items():
+            segments = path.split(".") if isinstance(path, str) else []
+            if len(segments) < 2 or segments[0] != "parameters" or not all(segments):
+                raise ValueError(
+                    f"Static workflow {slug!r} editable path {path!r} must be a dotted "
+                    "path under 'parameters'."
+                )
+            if mode not in MERGE_MODES:
+                raise ValueError(
+                    f"Static workflow {slug!r} editable path {path!r} has merge mode "
+                    f"{mode!r}, not one of {list(MERGE_MODES)}."
+                )
+            paths[tuple(segments)] = mode
+        for path, mode in paths.items():
+            inside = [
+                other
+                for other in paths
+                if other != path and path[: len(other)] == other
+            ]
+            # An override names one item of its list: <list path>.<item key>.<inner path>.
+            allowed = (
+                mode == "override"
+                and len(inside) == 1
+                and paths[inside[0]] == "extend"
+                and len(path) > len(inside[0]) + 1
+            )
+            if mode == "override" and not allowed:
+                raise ValueError(
+                    f"Static workflow {slug!r} override path {'.'.join(path)!r} must sit "
+                    "inside an item of an extend path."
+                )
+            if inside and not allowed:
+                raise ValueError(
+                    f"Static workflow {slug!r} editable path {'.'.join(path)!r} "
+                    f"sits inside {'.'.join(inside[0])!r}."
+                )
+
+    def editable_paths(
+        self,
+        *,
+        id: Optional[UUID] = None,
+        slug: Optional[str] = None,
+    ) -> Dict[str, MergeMode]:
+        resolved_slug = slug
+        if id is not None:
+            match = self._index_by_id.get(id)
+            resolved_slug = match[0] if match is not None else None
+        entry = self._catalog.get(resolved_slug) if resolved_slug else None
+        return dict((entry or {}).get("editable") or {})
 
     def list_slugs(self) -> List[str]:
         """Every reserved slug in the catalogue, in declaration order.
@@ -604,6 +769,15 @@ class StaticWorkflowCatalog(StaticWorkflowProvider):
         # A snippet (skill) keeps only uri + parameters; for runnable static workflows this is a
         # no-op. Flags are inferred: is_skill from the uri, is_static from the (reserved) slug.
         data = normalize_snippet_data(declared.data)
+        editable = self._catalog[slug].get("editable")
+        if editable and (slug, version) not in self._checked_versions:
+            # Here and not at construction, so a lazy version stays lazy.
+            check_code_items(
+                slug=slug,
+                data=data.model_dump(mode="json", exclude_none=True),
+                editable=editable,
+            )
+            self._checked_versions.add((slug, version))
         flags = infer_flags_from_data(data=data, slug=slug)
 
         # Take the declared content (name / description / data) and stamp the structural fields
@@ -618,5 +792,11 @@ class StaticWorkflowCatalog(StaticWorkflowProvider):
                 "workflow_id": _artifact_uuid(slug=slug),
                 "workflow_slug": slug,
                 "workflow_variant_id": _variant_uuid(slug=slug),
+                # `model_copy` skips the alias sync of `model_post_init`. The generic names
+                # are what a run's resolved references are built from, and a static agent's
+                # tools bind its artifact id from them.
+                "artifact_id": _artifact_uuid(slug=slug),
+                "artifact_slug": slug,
+                "variant_id": _variant_uuid(slug=slug),
             }
         )

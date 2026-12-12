@@ -108,6 +108,12 @@ export const SESSION_RECORDS_INCOMPLETE_CODE: RunErrorCode = "session_records_in
 export const SESSION_RECORDS_INCOMPLETE_MESSAGE =
   "Part of this session's history could not be saved, so the agent cannot continue it. Start a new session.";
 
+export const SESSION_DRIVE_REQUIRED_CODE: RunErrorCode = "session_drive_required";
+
+/** The line the person reads when an agent without a session drive runs on `inprocess`. */
+export const SESSION_DRIVE_REQUIRED_MESSAGE =
+  "The inprocess sandbox needs the session drive, and this agent has it turned off. Turn the session drive on, or run the agent on the 'local' sandbox.";
+
 export const ACCESS_DENIED_CODE: RunErrorCode = "access_denied";
 
 /**
@@ -154,6 +160,9 @@ export function accessDeniedClassified(): ClassifiedRunError {
 
 export type RunErrorCode =
   | "runner_error"
+  // The agent turns its session drive off, and the `inprocess` sandbox cannot run without it.
+  // Refused before anything ran; a retry fails the same way.
+  | "session_drive_required"
   // The sandbox provider (or this runner's own sandbox admission) is at capacity; retryable later.
   | "sandbox_capacity"
   // This runner is at its session or memory limit and refused a new session; retryable later.
@@ -196,6 +205,10 @@ export type RunErrorCode =
   // request error (400, 401, 403, 404, 422), so the turn never started. Unlike
   // `session_turn_in_use`, sending again fails the same way. Produced by `sessions/admission.ts`.
   | "session_admission_rejected"
+  // A Daytona sandbox cannot reach the Agenta API that serves the model gateway, so the harness
+  // never started. The operator changes AGENTA_API_URL; a retry fails the same way. Set by
+  // `run-plan.ts` (a loopback address) and `gateway-reachability.ts` (no answer).
+  | "sandbox_unreachable_gateway"
   // The sandbox died under a running turn: its liveness probe stopped answering, so the turn
   // was ended rather than left holding a machine that no longer exists. See
   // `sandbox-liveness.ts`.
@@ -496,6 +509,39 @@ export const MALFORMED_FUNCTION_CALL =
 export const MALFORMED_FUNCTION_CALL_MESSAGE =
   "The model sent a tool call that could not be read (malformed_function_call). Try again, or pick another model.";
 
+/**
+ * The ChatGPT plan behind a Codex subscription run is out of usage. OpenAI words it two ways:
+ * "You have hit your ChatGPT usage limit (plus plan). Try again in ~2075 min." and, once the
+ * limit is known, "Codex error: The usage limit has been reached". The limit belongs to the
+ * ChatGPT account, so signing in again does not lift it.
+ */
+export const CHATGPT_USAGE_LIMIT =
+  /you have hit your chatgpt usage limit|codex error: the usage limit has been reached/i;
+const CHATGPT_USAGE_LIMIT_RETRY_MINUTES = /try again in ~?(\d+)\s*min/i;
+
+/** When OpenAI says the limit lifts, in words, or undefined when it did not say. */
+function chatgptUsageLimitWait(raw: string): string | undefined {
+  const minutes = Number(CHATGPT_USAGE_LIMIT_RETRY_MINUTES.exec(raw)?.[1]);
+  if (!Number.isFinite(minutes) || minutes <= 0) return undefined;
+  if (minutes < 60) return minutes === 1 ? "1 minute" : `${minutes} minutes`;
+  const hours = Math.round(minutes / 60);
+  return hours === 1 ? "1 hour" : `${hours} hours`;
+}
+
+export function chatgptUsageLimitMessage(raw: string): string {
+  const wait = chatgptUsageLimitWait(raw);
+  const when = wait ? `Try again in about ${wait}` : "Try again later";
+  return `Your ChatGPT plan has reached its usage limit, so OpenAI refused this request. Signing in again does not change this. ${when}, or pick a model that does not use your ChatGPT subscription.`;
+}
+
+/** OpenAI refuses a model that a ChatGPT account cannot use through Codex. */
+export const CHATGPT_MODEL_UNSUPPORTED =
+  /the '([^'\n]{1,80})' model is not supported when using codex with a chatgpt account/i;
+
+export function chatgptModelUnsupportedMessage(model: string): string {
+  return `Your ChatGPT subscription cannot use the model ${sanitizeErrorText(model)}. Pick another model for this agent.`;
+}
+
 /** The proxy answered but cannot reach its own store, or was not reachable at all. */
 const PROXY_NO_DATABASE = /no_db_connection/i;
 const CONNECTION_FAILURE =
@@ -613,6 +659,13 @@ export function classifyRunError(
     return { message: MALFORMED_FUNCTION_CALL_MESSAGE, code: "upstream_error" };
   if (MODEL_REQUEST_TIMED_OUT.test(raw))
     return { message: MODEL_REQUEST_TIMED_OUT_MESSAGE, code: "upstream_error" };
+  // The ChatGPT plan's own refusals on a Codex subscription run, before the rate-limit and auth
+  // rules: neither is throttling, and neither is fixed by signing in again.
+  if (CHATGPT_USAGE_LIMIT.test(raw))
+    return { message: chatgptUsageLimitMessage(raw), code: "upstream_rejected" };
+  const unsupportedModel = CHATGPT_MODEL_UNSUPPORTED.exec(raw)?.[1];
+  if (unsupportedModel)
+    return { message: chatgptModelUnsupportedMessage(unsupportedModel), code: "model_unavailable" };
   // A budget refusal is checked first: it is the most specific reading of a 429, and its body also
   // trips the rate-limit and quota matchers below.
   if (BUDGET_REFUSAL.test(raw)) {
@@ -782,6 +835,14 @@ const PROVIDER_RETURNED_ERROR = /\bprovider returned error\b/i;
 /** A provider's content filter or moderation refusal, named in its own error. */
 const CONTENT_FILTER =
   /content[_ ]filter|content management policy|flagged by (?:the )?moderation|responsible ?ai polic/i;
+/**
+ * Pi's line for a stream the provider ended with a stop reason it maps to an error:
+ * "Provider stopped with: <reason>". The reasons below are safety stops (Google finish reasons,
+ * Anthropic `sensitive`, Bedrock content filter and guardrail): the provider blocked the answer.
+ */
+const PROVIDER_STOP = /\bprovider stopped with:\s*([A-Za-z_]+)/i;
+const SAFETY_STOP_REASON =
+  /^(?:prohibited_content|safety|blocklist|spii|recitation|image_safety|image_prohibited_content|image_recitation|sensitive|content_filtered|guardrail_intervened)$/i;
 const PROVIDER_TEXT_MAX_CHARS = 300;
 
 /** The part of a failed turn the person can act on: the rest of the conversation is unaffected. */
@@ -884,8 +945,12 @@ function describeProviderError(raw: string): string | undefined {
       return `The model provider (${provider}) returned an error: ${said} ${PROVIDER_ERROR_ADVICE}`;
     return `The model provider (${provider}) returned an error. ${PROVIDER_ERROR_ADVICE}`;
   }
-  if (CONTENT_FILTER.test(raw)) {
+  const stopReason = PROVIDER_STOP.exec(raw)?.[1];
+  if (CONTENT_FILTER.test(raw) || (stopReason && SAFETY_STOP_REASON.test(stopReason))) {
     return `The model provider's content filter blocked this request. ${PROVIDER_ERROR_ADVICE}`;
+  }
+  if (stopReason) {
+    return `The model provider stopped its answer with an error (${stopReason}). ${PROVIDER_ERROR_ADVICE}`;
   }
   if (PROVIDER_RETURNED_ERROR.test(raw)) {
     return `The model provider returned an error for this request. ${PROVIDER_ERROR_ADVICE}`;
@@ -985,6 +1050,22 @@ export class HarnessInitTimeoutError extends Error implements PublicError {
       `The ${harnessLabel} harness did not start within ${formatRunLimit(budgetMs)}, so the turn was ended. Send the message again to retry.`,
     );
     this.name = "HarnessInitTimeoutError";
+  }
+}
+
+export const SANDBOX_UNREACHABLE_GATEWAY_CODE: RunErrorCode = "sandbox_unreachable_gateway";
+
+/** The line the operator reads when a Daytona sandbox cannot reach the api at `origin`. */
+export function sandboxUnreachableGatewayMessage(origin: string): string {
+  return `The sandbox cannot reach the Agenta API at ${origin}. Set AGENTA_API_URL to an address that the sandbox can reach.`;
+}
+
+export class SandboxUnreachableGatewayError extends Error implements PublicError {
+  readonly publicCode: RunErrorCode = SANDBOX_UNREACHABLE_GATEWAY_CODE;
+
+  constructor(origin: string) {
+    super(sandboxUnreachableGatewayMessage(origin));
+    this.name = "SandboxUnreachableGatewayError";
   }
 }
 

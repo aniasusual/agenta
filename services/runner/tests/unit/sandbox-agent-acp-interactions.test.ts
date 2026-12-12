@@ -19,8 +19,8 @@ import type { ClientToolVerdict, Responder } from "../../src/responder.ts";
 import {
   ApprovalResponder,
   ConversationDecisions,
-  extractApprovalDecisions,
 } from "../../src/responder.ts";
+import { answeredDecisions } from "../utils/answered-decisions.ts";
 import type { PermissionPlan, Verdict } from "../../src/permission-plan.ts";
 import {
   attachPermissionResponder,
@@ -133,6 +133,8 @@ describe("attachPermissionResponder", () => {
     assert.equal(seen.permission?.[0].gate.toolName, "edit");
     assert.equal(seen.permission?.[0].gate.executor, "harness");
     assert.deepEqual(seen.permission?.[0].gate.args, { path: "a" });
+    // The gate passes the call's id, which names the server request at the gate.
+    assert.equal(seen.permission?.[0].toolCallId, "tool-1");
   });
 
   it("deny verdict replies reject and emits no interaction_request", async () => {
@@ -571,7 +573,7 @@ describe("attachPermissionResponder", () => {
 
   /** The replayed conversation: the model's commit, and the human's answer to it. */
   function replayedApproval(): Map<string, unknown[]> {
-    return extractApprovalDecisions({
+    return answeredDecisions({
       messages: [
         {
           role: "assistant",
@@ -735,6 +737,59 @@ describe("attachPermissionResponder", () => {
     }
   });
 
+  it("a session write the server allowed at the gate runs once with no card", async () => {
+    // The runner asks the server only for a session write. Its arguments carry no file
+    // markers, so the step a card takes before the call runs mints nothing.
+    const { cwd, state, wiring } = coldWorkspace();
+    try {
+      const replies: Array<{ id: string; reply: string }> = [];
+      const events: AgentEvent[] = [];
+      const { session, emit } = makeSession(async (id, reply) => {
+        replies.push({ id, reply });
+      });
+      const asked: string[] = [];
+
+      attachPermissionResponder({
+        session,
+        run: { emitEvent: (event) => events.push(event) },
+        responder: new ApprovalResponder(
+          permissionPlan("ask"),
+          new ConversationDecisions(new Map()),
+          () => {},
+          ({ toolName }) => {
+            asked.push(String(toolName));
+            return Promise.resolve({
+              permission: "allow",
+              basis: "configured_permission",
+            });
+          },
+        ),
+        toolSpecsByName: specsByName([
+          { name: "start_session", permission: "ask", readOnly: false },
+        ]),
+        onResolveApprovedContent: wiring.onResolveApprovedContent,
+        shouldRegateStaleApproval: wiring.shouldRegateStaleApproval,
+      });
+      emit({
+        id: "permission-session",
+        availableReplies: ["once", "reject"],
+        toolCall: {
+          toolCallId: "tool-session",
+          name: "start_session",
+          rawInput: { agent: "email-writer", message: "Draft the notes" },
+        },
+      });
+      await waitFor(() => replies.length > 0);
+
+      assert.deepEqual(asked, ["start_session"]);
+      assert.deepEqual(replies, [{ id: "permission-session", reply: "once" }]);
+      assert.deepEqual(events, [], "no card");
+      assert.equal(state.store.recordsFor("tool-session").length, 0);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("a POLICY allow is never re-gated, so the inline exception survives", async () => {
     // Contract section 4: an explicit `allow` is a positive statement by the policy owner, and
     // it resolves inline at the relay. Only a REPLAYED answer is in question here.
@@ -768,7 +823,7 @@ describe("attachPermissionResponder", () => {
   });
 
   it("resolves the original interaction token after a cold stored-decision reply", async () => {
-    const decisions = extractApprovalDecisions({
+    const decisions = answeredDecisions({
       messages: [
         {
           role: "assistant",
@@ -2458,5 +2513,93 @@ describe("the marker-resolution log detail", () => {
 
   it("degrades to an empty string rather than printing an empty bracket", () => {
     assert.equal(formatResolutionDetail({}), "");
+  });
+});
+
+// -------------------------------------------------------------------------- //
+// The MCP server and upstream tool name on the approval card, so the card's    //
+// "Always auto-approve" can write `mcps[].policy.tool_permissions`.            //
+// -------------------------------------------------------------------------- //
+
+describe("attachPermissionResponder: MCP tool on the approval payload", () => {
+  it("states the server and the server's own tool name for a resolved ACP MCP gate", async () => {
+    const { session, emit } = makeSession();
+    const events: AgentEvent[] = [];
+
+    attachPermissionResponder({
+      session,
+      run: { emitEvent: (event) => events.push(event) },
+      responder: fakeResponder({ kind: "pendingApproval" }),
+      // A server name that holds the separator: the rendered name alone cannot be split.
+      mcpPermissions: new Map([["acme__prod", { tools: new Map() }]]),
+    });
+    emit({
+      id: "perm-1",
+      toolCall: { toolCallId: "tool-1", name: "mcp__acme__prod__delete" },
+    });
+    await waitUntil(() => events.length > 0);
+
+    const payload = (events[0] as any).payload;
+    assert.equal(events[0].type, "interaction_request");
+    assert.equal(payload.mcpServer, "acme__prod");
+    assert.equal(payload.mcpToolName, "delete");
+  });
+
+  it("states nothing when the name is ambiguous or not an MCP tool", async () => {
+    for (const name of ["mcp__acme__prod__delete", "Bash"]) {
+      const { session, emit } = makeSession();
+      const events: AgentEvent[] = [];
+      attachPermissionResponder({
+        session,
+        run: { emitEvent: (event) => events.push(event) },
+        responder: fakeResponder({ kind: "pendingApproval" }),
+        mcpPermissions: new Map([
+          ["acme", { tools: new Map() }],
+          ["acme__prod", { tools: new Map() }],
+        ]),
+      });
+      emit({ id: "perm-1", toolCall: { toolCallId: "tool-1", name } });
+      await waitUntil(() => events.length > 0);
+
+      // The card must exist: an absent event would pass the two checks below on its own.
+      assert.equal(events[0]?.type, "interaction_request", name);
+      const payload = (events[0] as any).payload;
+      assert.equal("mcpServer" in payload, false, name);
+      assert.equal("mcpToolName" in payload, false, name);
+    }
+  });
+
+  it("states the envelope's server and tool for a Pi MCP gate", async () => {
+    const { session, emit } = makeSession();
+    const events: AgentEvent[] = [];
+
+    attachPermissionResponder({
+      session,
+      run: { emitEvent: (event) => events.push(event) },
+      responder: fakeResponder({ kind: "pendingApproval" }),
+      piToolSpecsByName: piSpecs(),
+      mcpPermissions: new Map([["acme-prod", { tools: new Map() }]]),
+    });
+    emit(
+      piGateRequest({
+        gate: "pi-mcp-tool",
+        toolName: "mcp__acme_prod__get_issue",
+        toolCallId: "call_1",
+        input: { id: 1 },
+        message: buildPiGateEnvelope({
+          gate: "pi-mcp-tool",
+          toolName: "mcp__acme_prod__get_issue",
+          toolCallId: "call_1",
+          input: { id: 1 },
+          mcpServer: "acme-prod",
+          mcpTool: "get-issue",
+        }),
+      }),
+    );
+    await waitUntil(() => events.length > 0);
+
+    const payload = (events[0] as any).payload;
+    assert.equal(payload.mcpServer, "acme-prod");
+    assert.equal(payload.mcpToolName, "get-issue");
   });
 });

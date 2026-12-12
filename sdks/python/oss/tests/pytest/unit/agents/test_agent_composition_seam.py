@@ -24,7 +24,11 @@ from agenta.sdk.agents import (
 )
 from agenta.sdk.agents.connections import (
     ConnectionResolutionError,
+    Endpoint,
+    GatewayCredentials,
+    ModelRef,
     ResolvedConnection,
+    RuntimeAuthContext,
     UnsupportedDeploymentError,
     UnsupportedProviderError,
 )
@@ -34,7 +38,11 @@ from agenta.sdk.agents.dtos import (
     RunContextWorkflow,
     SessionContext,
 )
-from agenta.sdk.agents.handler import AgentComposition, make_agent_handler
+from agenta.sdk.agents.handler import (
+    AgentComposition,
+    _default_resolve_session_connection,
+    make_agent_handler,
+)
 from agenta.sdk.agents.interfaces import Backend, Sandbox, Session
 from agenta.sdk.agents.streaming import AgentStream
 from agenta.sdk.agents.tools import (
@@ -133,6 +141,7 @@ class _FakeBackend(Backend):
         session_id=None,
         detached=False,
         turn_id=None,
+        session_turn_id=None,
         project_id=None,
         control_command_id=None,
         effective_parameters=None,
@@ -147,7 +156,7 @@ class _FakeBackend(Backend):
         self.created_gateway_policies.append(gateway_policy)
         self.created_detached.append(detached)
         self.created_coordination.append(
-            (session_id, turn_id, project_id, control_command_id)
+            (session_id, turn_id, session_turn_id, project_id, control_command_id)
         )
         self.created_configs.append(config)
         self.created_turn_contexts.append(turn_context)
@@ -258,6 +267,7 @@ async def test_detached_coordination_meta_reaches_the_backend_session():
             session_id="session-1",
             meta={
                 "run_id": "turn-continuation-1",
+                "session_turn_id": "turn-start",
                 "project_id": "project-1",
                 "control_command_id": "command-1",
             },
@@ -267,7 +277,56 @@ async def test_detached_coordination_meta_reaches_the_backend_session():
     )
 
     assert backend.created_coordination == [
-        ("session-1", "turn-continuation-1", "project-1", "command-1")
+        (
+            "session-1",
+            "turn-continuation-1",
+            "turn-start",
+            "project-1",
+            "command-1",
+        )
+    ]
+
+
+async def test_a_fresh_session_turn_gets_a_minted_turn_id():
+    backend = _FakeBackend()
+    handler = make_agent_handler(
+        AgentComposition(
+            select_backend=lambda template: backend,
+            resolve_connection=_no_connection,
+        )
+    )
+
+    await handler(
+        request=WorkflowServiceRequest(session_id="session-1"),
+        messages=[{"role": "user", "content": "hi"}],
+        parameters=_params(),
+    )
+
+    ((_, turn_id, _, _, _),) = backend.created_coordination
+    assert turn_id
+
+
+async def test_a_continuation_without_run_id_gets_no_minted_turn_id():
+    # The runner refuses a continuation with no turnId. A minted id would hide that refusal.
+    backend = _FakeBackend()
+    handler = make_agent_handler(
+        AgentComposition(
+            select_backend=lambda template: backend,
+            resolve_connection=_no_connection,
+        )
+    )
+
+    await handler(
+        request=WorkflowServiceRequest(
+            session_id="session-1",
+            meta={"control_command_id": "command-1"},
+        ),
+        messages=[{"role": "user", "content": "approved"}],
+        parameters=_params(),
+    )
+
+    assert backend.created_coordination == [
+        ("session-1", None, None, None, "command-1")
     ]
 
 
@@ -366,6 +425,71 @@ async def test_default_composition_rejects_unconsumable_deployment_post_resolve(
             ),
         )
     assert isinstance(raised.value.__cause__, UnsupportedDeploymentError)
+
+
+async def test_pi_on_bedrock_from_the_vault_fails_loud():
+    """An API that declines Bedrock at resolve (older, gateway off, or a model other than
+    Claude) sends the run to the vault. Pi has no client for Bedrock's own API, so the run
+    stops before a sandbox starts instead of failing at the provider."""
+
+    async def _resolve(*, model, context):
+        return ResolvedConnection(
+            provider="anthropic",
+            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            deployment="bedrock",
+            credential_mode="env",
+            credentials=[
+                {
+                    "binding": {
+                        "kind": "environment",
+                        "name": "AWS_BEARER_TOKEN_BEDROCK",
+                    },
+                    "value": "bedrock-api-key-test",
+                    "usage": "local_use",
+                }
+            ],
+        )
+
+    with pytest.raises(UnsupportedDeploymentError):
+        await _default_resolve_session_connection(
+            ModelRef(
+                provider="anthropic",
+                model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                connection={"mode": "agenta", "slug": "my-bedrock"},
+            ),
+            RuntimeAuthContext(harness="pi_core", backend="local"),
+            resolve_connection=_resolve,
+        )
+
+
+async def test_pi_runs_claude_on_bedrock_through_the_gateway():
+    """Through the gateway, Pi drives a Bedrock connection with its Anthropic client."""
+
+    async def _resolve(*, model, context):
+        return ResolvedConnection(
+            provider="anthropic",
+            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            deployment="bedrock",
+            credential_mode="none",
+            endpoint=Endpoint(
+                base_url="https://gw.example.com/gateways/llms/custom/my-bedrock"
+            ),
+            gateway_credentials=GatewayCredentials(
+                header="X-AG-Credentials", value="ApiKey mock-gateway-credentials"
+            ),
+        )
+
+    resolved = await _default_resolve_session_connection(
+        ModelRef(
+            provider="anthropic",
+            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            connection={"mode": "agenta", "slug": "my-bedrock"},
+        ),
+        RuntimeAuthContext(harness="pi_core", backend="local"),
+        resolve_connection=_resolve,
+    )
+
+    assert resolved.deployment == "bedrock"
 
 
 async def test_named_connection_defers_provider_reject_to_post_resolve():

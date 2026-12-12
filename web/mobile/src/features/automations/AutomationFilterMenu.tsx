@@ -1,42 +1,41 @@
 import {useMemo} from "react"
 
 import {
-    AUTOMATION_STATUS_LABEL,
+    automationStatusLabel,
+    automationTypeLabel,
     DEFAULT_AUTOMATION_LIST_VIEW,
     isDefaultAutomationListView,
     type AutomationGrouping,
     type AutomationListView,
     type AutomationStatusFilter,
     type AutomationTypeFilter,
+    useAutomationText,
 } from "@agenta/automation-ui"
 import {AgentGlyph} from "@agenta/entity-ui/agent"
+import {useT} from "@agenta/i18n"
+import automationsScreensCatalog from "@agenta/i18n/catalogs/automations.screens"
 import {FilterMenu, type FilterMenuSection} from "@agenta/ui/filter-menu"
 import {
-    ClockClockwise,
+    Asterisk,
+    CalendarBlank,
     Lightning,
     Minus,
+    Pulse,
     Robot,
     Rows,
-    SquaresFour,
-    Waveform,
+    Shapes,
 } from "@phosphor-icons/react"
 
 const ICON = 14
 
 /** The two status filters get the dot the Status column paints, so filter and column read alike. */
 const StatusDot = ({className}: {className: string}) => (
-    <span aria-hidden className={`size-1.5 rounded-full ${className}`} />
+    <span aria-hidden className={`size-1.5 rounded-round ${className}`} />
 )
 
 /**
- * The automations list's single view control: type, status and agent, then how the rows are cut.
- *
  * No sort row: the list is newest-first everywhere in this app, and a reader who wants a name
  * has the search field. Grouping is the only cut worth choosing.
- *
- * Everything the shared `FilterMenu` knows about this screen arrives here as props — the package
- * never learns what an automation is, and this file never re-implements a row, a flyout or a
- * check mark.
  */
 export const AutomationFilterMenu = ({
     view,
@@ -45,96 +44,139 @@ export const AutomationFilterMenu = ({
 }: {
     view: AutomationListView
     onChange: (view: AutomationListView) => void
-    /** The roster the screen already reads, as `{id, name}` in display order. */
-    agents: {id: string; name: string}[]
+    /** The roster the screen already reads, as `{id, name}` in display order; none on one agent's page. */
+    agents?: {id: string; name: string}[]
 }) => {
+    const t = useT(automationsScreensCatalog)
+    useAutomationText()
     const sections = useMemo<FilterMenuSection[]>(
         () => [
             {
                 key: "type",
-                label: "Type",
-                icon: <Lightning size={ICON} />,
+                label: t("automations.screens.filterType"),
+                icon: <Shapes size={ICON} />,
                 value: view.type,
+                defaultValue: DEFAULT_AUTOMATION_LIST_VIEW.type,
                 options: [
-                    {value: "all", label: "All", icon: <SquaresFour size={ICON} />},
-                    {value: "schedule", label: "Schedule", icon: <ClockClockwise size={ICON} />},
-                    {value: "event", label: "Event", icon: <Lightning size={ICON} />},
+                    {
+                        value: "all",
+                        label: t("automations.screens.filterAll"),
+                        icon: <Asterisk size={ICON} />,
+                    },
+                    {
+                        value: "schedule",
+                        label: automationTypeLabel("schedule"),
+                        icon: <CalendarBlank size={ICON} />,
+                    },
+                    {
+                        value: "event",
+                        label: automationTypeLabel("event"),
+                        icon: <Lightning size={ICON} />,
+                    },
                 ],
                 onChange: (value) => onChange({...view, type: value as AutomationTypeFilter}),
             },
             {
                 key: "status",
-                label: "Status",
-                icon: <Waveform size={ICON} />,
+                label: t("automations.screens.filterStatus"),
+                icon: <Pulse size={ICON} />,
                 value: view.status,
+                defaultValue: DEFAULT_AUTOMATION_LIST_VIEW.status,
                 options: [
-                    {value: "all", label: "All", icon: <SquaresFour size={ICON} />},
+                    {
+                        value: "all",
+                        label: t("automations.screens.filterAll"),
+                        icon: <Asterisk size={ICON} />,
+                    },
                     {
                         value: "working",
-                        label: AUTOMATION_STATUS_LABEL.working,
+                        label: automationStatusLabel("working"),
                         icon: <StatusDot className="bg-success" />,
                     },
                     {
                         value: "paused",
-                        label: AUTOMATION_STATUS_LABEL.paused,
+                        label: automationStatusLabel("paused"),
                         icon: <StatusDot className="bg-muted-foreground" />,
                     },
                 ],
                 onChange: (value) => onChange({...view, status: value as AutomationStatusFilter}),
             },
-            {
-                key: "agent",
-                label: "Agent",
-                icon: <Robot size={ICON} />,
-                value: view.agent,
-                options: [
-                    {value: "all", label: "All agents", icon: <Robot size={ICON} />},
-                    ...agents.map((agent) => ({
-                        value: agent.id,
-                        label: agent.name,
-                        // The agent's own glyph, as in the table's Agent column.
-                        icon: (
-                            <AgentGlyph
-                                workflowId={agent.id}
-                                size={ICON}
-                                fallback={<Robot size={ICON} aria-hidden />}
-                            />
-                        ),
-                    })),
-                ],
-                emptyText: "No agents yet",
-                wide: true,
-                onChange: (value) => onChange({...view, agent: value}),
-            },
+            ...(agents
+                ? [
+                      {
+                          key: "agent",
+                          label: t("automations.screens.filterAgent"),
+                          icon: <Robot size={ICON} />,
+                          value: view.agent,
+                          defaultValue: DEFAULT_AUTOMATION_LIST_VIEW.agent,
+                          options: [
+                              {
+                                  value: "all",
+                                  label: t("automations.screens.filterAllAgents"),
+                                  icon: <Robot size={ICON} />,
+                              },
+                              ...agents.map((agent) => ({
+                                  value: agent.id,
+                                  label: agent.name,
+                                  // The agent's own glyph, as in the table's Agent column.
+                                  icon: (
+                                      <AgentGlyph
+                                          workflowId={agent.id}
+                                          size={ICON}
+                                          fallback={<Robot size={ICON} aria-hidden />}
+                                      />
+                                  ),
+                              })),
+                          ],
+                          emptyText: t("automations.screens.filterNoAgents"),
+                          wide: true,
+                          onChange: (value: string) => onChange({...view, agent: value}),
+                      },
+                  ]
+                : []),
             {
                 key: "group",
-                label: "Group by",
+                label: t("automations.screens.filterGroupBy"),
                 icon: <Rows size={ICON} />,
                 block: "sort",
                 value: view.group,
                 options: [
-                    {value: "none", label: "None", icon: <Minus size={ICON} />},
-                    {value: "type", label: "Type", icon: <Lightning size={ICON} />},
-                    {value: "status", label: "Status", icon: <Waveform size={ICON} />},
-                    {value: "agent", label: "Agent", icon: <Robot size={ICON} />},
+                    {
+                        value: "none",
+                        label: t("automations.screens.groupNone"),
+                        icon: <Minus size={ICON} />,
+                    },
+                    {
+                        value: "type",
+                        label: t("automations.screens.filterType"),
+                        icon: <Shapes size={ICON} />,
+                    },
+                    {
+                        value: "status",
+                        label: t("automations.screens.filterStatus"),
+                        icon: <Pulse size={ICON} />,
+                    },
+                    ...(agents
+                        ? [
+                              {
+                                  value: "agent",
+                                  label: t("automations.screens.filterAgent"),
+                                  icon: <Robot size={ICON} />,
+                              },
+                          ]
+                        : []),
                 ],
                 onChange: (value) => onChange({...view, group: value as AutomationGrouping}),
             },
         ],
-        [agents, onChange, view],
+        [agents, onChange, t, view],
     )
 
     return (
         <FilterMenu
             sections={sections}
             align="start"
-            // Icon alone: the table beside it is already the subject, and the word "Filter"
-            // added a second label to a toolbar that has one.
-            label={null}
             size="default"
-            // The square icon size is 28; the search field and New automation are both 32.
-            triggerClassName="size-8"
-            active={!isDefaultAutomationListView(view)}
             // The mode survives a reset: it is how the reader chose to read the list, not what
             // they narrowed it to.
             onReset={() => onChange({...DEFAULT_AUTOMATION_LIST_VIEW, mode: view.mode})}

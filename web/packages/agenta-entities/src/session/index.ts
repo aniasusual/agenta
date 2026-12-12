@@ -37,6 +37,7 @@ export {
     unarchiveSession as unarchiveSessionRemote,
     querySessionMounts,
     queryAgentMounts,
+    queryMountsBySlugs,
     queryMountFiles,
     queryLatestMountFiles,
     readMountFile,
@@ -61,6 +62,7 @@ export {
     projectScopedRequest,
     callFern,
     isAbortError,
+    isConflictError,
 } from "./api/client"
 export {
     sessionRecordSchema,

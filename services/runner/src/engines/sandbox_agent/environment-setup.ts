@@ -11,14 +11,18 @@ import type {
   ExecutableToolGate,
   ExecutableToolVerdict,
 } from "../../tools/executable-tool-gate.ts";
-import { agentMountPath, signAgentMountCredentials } from "./agent-mount.ts";
 import { createToolCallCorrelationIndex } from "./client-tools.ts";
 import {
   configureCodexHome,
   configureDaytonaCodexEnv,
 } from "./codex-assets.ts";
 import { buildDaemonEnv, resolveDaemonBinary } from "./daemon.ts";
-import { classifyRunError, conciseError } from "./errors.ts";
+import {
+  classifyRunError,
+  conciseError,
+  SESSION_DRIVE_REQUIRED_CODE,
+  SESSION_DRIVE_REQUIRED_MESSAGE,
+} from "./errors.ts";
 import { signSessionMountCredentials, type MountCredentials } from "./mount.ts";
 import { PI_MODEL_PROVIDER_OVERRIDE_ENV } from "../../extensions/model-provider-override.ts";
 import { isCrbnWorkspaceBridgeRun } from "../../extensions/crbn-workspace-bridge.ts";
@@ -49,6 +53,14 @@ import {
 } from "./subscription-login/files.ts";
 import { subscriptionPublishState } from "./subscription-login/publisher.ts";
 import { configFingerprint } from "./session-identity.ts";
+import {
+  driveLogKind,
+  driveSubject,
+  selectRunDrives,
+  signAgentMountCredentials,
+  signMountCredentialsBySlug,
+  type RunDrive,
+} from "./run-drives.ts";
 import type {
   SandboxAgentDeps,
   SessionEnvironment,
@@ -82,51 +94,77 @@ export async function prepareEnvironmentSetup(
     sessionId: () => environment?.sessionId ?? request.sessionId?.trim(),
   });
 
+  // The drives this run mounts, decided once from the request (`run-drives.ts`).
+  const selection = selectRunDrives(request, logger);
+  // `inprocess` opens the session and publishes skill files on the session drive, so it has no
+  // throwaway working folder to fall back to.
+  if (
+    request.hasSessionDrive === false &&
+    sandboxProviderTraits(resolveSandboxProviderId(request, deps.sandboxProvider)).harnessInRunner
+  ) {
+    return {
+      ok: false as const,
+      error: SESSION_DRIVE_REQUIRED_MESSAGE,
+      errorCode: SESSION_DRIVE_REQUIRED_CODE,
+    };
+  }
+
   // Sign BEFORE buildRunPlan so the prefix is available for the durable cwd derivation.
   // Inputs (sessionId, apiBase, credential) are independent of the plan. Best-effort: null on
   // failure leaves durableCwd undefined and buildRunPlan falls back to the ephemeral path.
+  // Every sign starts at the same time; each signer answers null for a drive it cannot sign.
   const sessionForMount = request.sessionId?.trim();
   const runCred = runCredential(request);
   const signMount =
     deps.signSessionMountCredentials ?? signSessionMountCredentials;
-  let mountCreds: MountCredentials | null =
-    presignedMount !== undefined
-      ? presignedMount
-      : sessionForMount && runCred
-        ? await signMount(sessionForMount, {
-            apiBase: apiBase(),
-            authorization: runCred,
-            log: logger,
-            signal,
-          })
-        : null;
-  // A session-owned run expects a durable session cwd mount. When signing returns nothing the run
-  // still proceeds on an ephemeral cwd (behavior unchanged, RSH-11); emit one structured warning
-  // keyed by mount kind so durable-to-ephemeral degradation is measurable, not silent.
-  if (sessionForMount && !mountCreds) {
-    logger(
-      `mount degraded kind=session_cwd cause=sign_returned_no_mount session=${sessionForMount}`,
-    );
-  }
-
   const artifactId = request.runContext?.workflow?.artifact?.id?.trim();
   const usesCrbnWorkspaceBridge = isCrbnWorkspaceBridgeRun(request);
   const signAgentMount =
     deps.signAgentMountCredentials ?? signAgentMountCredentials;
-  const agentMountCreds: MountCredentials | null =
-    !usesCrbnWorkspaceBridge && artifactId && runCred
-      ? await signAgentMount(artifactId, {
-          apiBase: apiBase(),
-          authorization: runCred,
-          log: logger,
-          signal,
-        })
-      : null;
-  // A workflow-artifact run expects an agent mount unless it uses the direct CRBN workspace bridge.
-  if (!usesCrbnWorkspaceBridge && artifactId && !agentMountCreds) {
+  const signMountBySlug =
+    deps.signMountCredentialsBySlug ?? signMountCredentialsBySlug;
+  const signDeps = () => ({
+    apiBase: apiBase(),
+    authorization: runCred!,
+    log: logger,
+    signal,
+  });
+  const [signedSession, legacyAgentCreds, ...driveCreds] = await Promise.all([
+    presignedMount !== undefined
+      ? presignedMount
+      : selection.session && runCred
+        ? signMount(sessionForMount!, signDeps())
+        : null,
+    !usesCrbnWorkspaceBridge && selection.legacyAgentDrive && runCred
+      ? signAgentMount(artifactId!, signDeps())
+      : null,
+    ...selection.drives.map((d) =>
+      runCred ? signMountBySlug(d.slug, d.access, d.isHome, signDeps()) : null,
+    ),
+  ]);
+  // A presigned mount was signed before the request's drive list was read.
+  const mountCreds: MountCredentials | null = selection.session ? signedSession : null;
+  // A session-owned run expects a durable session cwd mount. When signing returns nothing the run
+  // still proceeds on an ephemeral cwd (behavior unchanged, RSH-11); emit one structured warning
+  // keyed by mount kind so durable-to-ephemeral degradation is measurable, not silent.
+  if (selection.session && !mountCreds) {
     logger(
-      `mount degraded kind=agent_mount cause=sign_returned_no_mount artifact=${artifactId}`,
+      `mount degraded kind=session_cwd cause=sign_returned_no_mount session=${sessionForMount}`,
     );
+  }
+  const drives: RunDrive[] = [
+    ...(!usesCrbnWorkspaceBridge && selection.legacyAgentDrive
+      ? [{ artifactId, access: "read-write" as const, isHome: true, credentials: legacyAgentCreds }]
+      : []),
+    ...selection.drives.map((d, i) => ({ ...d, credentials: driveCreds[i] ?? null })),
+  ];
+  // Same structured degrade signal per drive; a refused home sign means no home for this run.
+  for (const drive of drives) {
+    if (!drive.credentials) {
+      logger(
+        `mount degraded kind=${driveLogKind(drive)} cause=sign_returned_no_mount ${driveSubject(drive)}`,
+      );
+    }
   }
   // Derive the durable cwd from the sign prefix (one source of truth, both providers).
   // <prefix> is already the mount's stored prefix ("mounts/<scope_id>/<mount_id>"), so no extra
@@ -165,12 +203,15 @@ export async function prepareEnvironmentSetup(
     const classified = classifyRunError(err, request.harness ?? "agent", request.modelConnection?.provider, { unknownText: hidden ? "hidden" : "sanitized" });
     return { ok: false as const, error: classified.message };
   }
-  if (!planResult.ok) return { ok: false as const, error: planResult.error };
+  if (!planResult.ok) {
+    return {
+      ok: false as const,
+      error: planResult.error,
+      ...(planResult.errorCode ? { errorCode: planResult.errorCode } : {}),
+    };
+  }
   const plan = planResult.plan;
   const piSkillSnapshot = resolvePiSkillSnapshot(plan);
-  const agentMountDir = agentMountCreds
-    ? agentMountPath(plan.workspace.cwd)
-    : undefined;
 
   // Clear-then-apply (Security rule 5): on a managed run (credentialMode "env") the daemon
   // inherits NONE of the sidecar's own provider keys, so only the resolved
@@ -254,7 +295,11 @@ export async function prepareEnvironmentSetup(
   ) {
     const registry = await loadPiBuiltinRegistry(logger);
     if (registry) {
-      piModelConfig = buildPiModelRegistrationPlan(request, registry);
+      try {
+        piModelConfig = buildPiModelRegistrationPlan(request, registry);
+      } catch (err) {
+        piModelConfigError = err as Error;
+      }
     }
   }
   if (piModelConfig) {
@@ -435,7 +480,7 @@ export async function prepareEnvironmentSetup(
       ? subscriptionPublishState(subscriptionForRun)
       : undefined,
     mountCreds,
-    agentMountCreds,
+    drives,
     mountProjectId: mountCreds?.projectId,
     projectScopeId: projectScopeFor(request, mountCreds?.projectId)?.id,
     loadedFromContinuity: false,
@@ -447,7 +492,6 @@ export async function prepareEnvironmentSetup(
     continuityTurnIndex: undefined,
     sessionDestroyRequested: false,
     mountedCwd: undefined,
-    agentMountedPath: undefined,
     installedMountExpiries: {},
     durableCwdSafeToDelete: true,
     // Local runs get a plain rmSync cleanup for the throwaway cwd; Daytona has none on this host.
@@ -477,7 +521,6 @@ export async function prepareEnvironmentSetup(
   return {
     ok: true as const,
     acquireStartedAt,
-    agentMountDir,
     artifactId,
     binaryPath,
     deferredClientToolRelay,
@@ -503,6 +546,7 @@ export async function prepareEnvironmentSetup(
     sessionForMount,
     signAgentMount,
     signMount,
+    signMountBySlug,
     strictModel,
     timingLog,
   };

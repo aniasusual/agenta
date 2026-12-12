@@ -1,6 +1,5 @@
 ---
 title: System Architecture
-slug: /self-host/infrastructure/architecture
 description: "Overview of Agenta's system architecture, components, and service relationships"
 sidebar_position: 1
 ---
@@ -115,6 +114,9 @@ environment selector; an empty selector runs the whole family.
   - **Interaction Dispatch**: dispatches async session interactions (`queues:interactions`).
   - **Evaluation Execution**: runs asynchronous evaluation workloads (`queues:evaluations`).
   - **Channel Messages**: processes incoming Slack and Telegram messages (`queues:channels-inbox`).
+    When `channels-inbox` is selected, `worker-queues` also holds the Discord Gateway
+    sockets, because Discord delivers messages only over its socket. One Redis lock makes
+    one replica hold every Discord socket; the other replicas take over when it stops.
 
 Stream and queue names, consumer groups, and message shapes are unchanged by this
 grouping, so scaling a container out shares work across its consumer groups.
@@ -137,8 +139,8 @@ The runner runs each harness in a sandbox: the local runner container (`local`, 
 Daytona cloud sandbox (`daytona`, enabled by adding `daytona` to
 `AGENTA_RUNNER_ENABLED_SANDBOX_PROVIDERS`).
 
-See [How agents run](/self-host/agent-execution/how-agents-run) for the runner topology and
-[Runner and sandbox configuration](/self-host/configuration#agent-runner) for the
+See [How agents run](/self-host/concepts/how-agents-run) for the runner topology and
+[Runner and sandbox configuration](/self-host/reference/configuration#agent-runner) for the
 variables.
 
 ## Services Backend
@@ -208,7 +210,7 @@ Per-deployment default:
 - Kubernetes (operator choice): enable via `store.seaweedfs.enabled=true`.
 - Live / private cloud: external AWS S3 (`store.seaweedfs.enabled=false`).
 
-See the [Store configuration reference](/self-host/configuration#store-durable-object-store).
+See the [Store configuration reference](/self-host/reference/configuration#store-durable-object-store).
 
 ## Service Dependencies
 

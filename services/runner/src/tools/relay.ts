@@ -50,8 +50,11 @@ import type {
   GatewayPolicy,
   ResolvedToolSpec,
   RunContext,
-  ToolCallbackContext,
 } from "../protocol.ts";
+import {
+  RunCredentialExpiredError,
+  type ToolCallbackRuntime,
+} from "./run-credential.ts";
 import {
   filterGatewaySearchResult,
   gatewayToolUnavailableText,
@@ -68,6 +71,7 @@ import {
 } from "./gateway-policy.ts";
 import type { ClientToolRelay } from "./client-tool-relay.ts";
 import {
+  RELAY_CANCEL_SUFFIX,
   RELAY_POLL_MS,
   RELAY_REQ_SUFFIX,
   RELAY_RES_SUFFIX,
@@ -98,6 +102,7 @@ export type {
 // shared with the in-sandbox writer); importers that still reach it through this module
 // keep working while they migrate.
 export {
+  RELAY_CANCEL_SUFFIX,
   RELAY_POLL_MS,
   RELAY_REQ_SUFFIX,
   RELAY_RES_SUFFIX,
@@ -181,7 +186,10 @@ export type RelayExecutionGuard = (
 export type RelayExecutionAuthorizer = (
   spec: ResolvedToolSpec,
   req: ExecuteRelayRequest,
-) => Promise<{ ok: true; args: unknown } | { ok: false; reason: string }>;
+) => Promise<
+  | { ok: true; args: unknown }
+  | { ok: false; reason: string }
+>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -380,12 +388,12 @@ type GatewayExecution =
       args: Record<string, unknown>;
       context: GatewayCallContext;
     }
-  /** `integration` names whose catalog the error envelope's suggestions may draw from. */
+  /** `policyKey` names the entry whose tool table the error envelope's suggestions may draw from. */
   | {
       kind: "run";
       args: Record<string, unknown>;
       context: GatewayCallContext;
-      integration: string;
+      policyKey: string;
     };
 
 /**
@@ -421,7 +429,7 @@ interface GatewaySeam {
 async function executeRelayedTool(
   spec: ResolvedToolSpec,
   req: ExecuteRelayRequest,
-  callback: ToolCallbackContext | undefined,
+  callback: ToolCallbackRuntime | undefined,
   runContext: RunContext | undefined,
   clientToolRelay: ClientToolRelay | undefined,
   guard: RelayExecutionGuard | undefined,
@@ -486,9 +494,15 @@ async function executeRelayedTool(
     });
     // rank: where this tool sat in the last filtered search (1-based), or -1 when the model ran
     // it without search offering it. searches=0 with a run attempt is the "guessed a key" case.
-    const rank = gateway.memory.offered.indexOf(plan.display) + 1;
+    // The rank key is per integration, because a search hit is: never the display string.
+    const rank =
+      gateway.memory.offered.indexOf(
+        `${plan.target.integration}.${plan.target.tool}`,
+      ) + 1;
     log?.(
-      `[gateway] gate integration=${plan.target.integration} tool=${plan.target.tool} ` +
+      `[gateway] gate integration=${plan.target.integration} ` +
+        (plan.target.account ? `account=${plan.target.account} ` : "") +
+        `tool=${plan.target.tool} ` +
         `permission=${plan.permission} outcome=${verdict.kind} ` +
         `rank=${rank > 0 ? rank : -1} searches=${gateway.memory.searches}`,
     );
@@ -501,7 +515,7 @@ async function executeRelayedTool(
       kind: "run",
       args: plan.target.arguments,
       context: plan.context,
-      integration: plan.target.integration,
+      policyKey: plan.target.policyKey,
     };
   } else if (spec.callRef === GATEWAY_SEARCH_CALL_REF) {
     // Rejected here rather than at the API: only the runner holds the configured set.
@@ -555,11 +569,13 @@ async function executeRelayedTool(
 async function executeAllowedRelayedTool(
   spec: ResolvedToolSpec,
   req: ExecuteRelayRequest,
-  callback: ToolCallbackContext | undefined,
+  callback: ToolCallbackRuntime | undefined,
   runContext: RunContext | undefined,
   gateway: GatewaySeam,
   resolved: GatewayExecution | undefined,
   log?: (msg: string) => void,
+  // The turn's abort signal. A stopped turn must not wait out a long per-tool limit (a
+  // reference tool waits up to 30 minutes), because `stop()` drains every in-flight call.
   signal?: AbortSignal,
 ): Promise<string | RelayRefusal> {
   assertRequiredArguments(spec, req.args);
@@ -576,7 +592,9 @@ async function executeAllowedRelayedTool(
     try {
       text = await callAgentaTool(
         callback.endpoint,
-        callback.authorization,
+        typeof callback.credential === "function"
+          ? callback.credential()
+          : (callback as unknown as { authorization?: string }).authorization,
         spec.callRef ?? "",
         req.toolCallId,
         resolved.args,
@@ -590,7 +608,7 @@ async function executeAllowedRelayedTool(
                 sanitizeErrorContent: (content: string) =>
                   sanitizeGatewayRunError(
                     content,
-                    resolved.integration,
+                    resolved.policyKey,
                     gateway.policy,
                   ),
               }
@@ -609,6 +627,14 @@ async function executeAllowedRelayedTool(
       // one shape.
       gateway.memory.searches += 1;
       gateway.memory.offered = [];
+      // An expired run credential is the one exception: retrying cannot fix it.
+      if (err instanceof RunCredentialExpiredError) {
+        log?.(
+          `[gateway] search outcome=failed reason=run_credential_expired ` +
+            `envelope=${err.envelope.code}`,
+        );
+        return new RelayRefusal(err.message);
+      }
       log?.(
         `[gateway] search outcome=failed reason=callback_error ` +
           `envelope=${TOOL_SEARCH_UNAVAILABLE_ERROR.code}`,
@@ -678,10 +704,11 @@ async function executeAllowedRelayedTool(
   // and the run's authorization is reused (see tools/direct.ts). A spec carries `call` XOR
   // `callRef`, so this is checked before the gateway fallback. `runContext` fills the
   // `call.context` bindings server-side (direct-call tools, Phase 3a), hidden from the model.
+  // Both modes see the call's own id as `tool.call_id`, so either can key a retry on it.
+  const callContext: RunContext | undefined = req.toolCallId
+    ? { ...runContext, tool: { call_id: req.toolCallId } }
+    : runContext;
   if (spec.call) {
-    const callContext: RunContext | undefined = req.toolCallId
-      ? { ...runContext, tool: { call_id: req.toolCallId } }
-      : runContext;
     const body = assembleBody(spec.call, dispatchArgs, callContext, spec.name);
     const url = directCallUrl(callback.endpoint, spec.call, body);
     // Path params were just substituted into the URL from this same body; strip them so a
@@ -690,23 +717,38 @@ async function executeAllowedRelayedTool(
     for (const name of pathParamNames(spec.call.path)) {
       deepDelete(body, name);
     }
-    return callDirect(spec.call.method, url, callback.authorization, body, {
-      signal,
-      runKind: runContext?.run?.kind,
-    });
+    return callDirect(
+      spec.call.method,
+      url,
+      typeof callback.credential === "function"
+        ? callback.credential()
+        : (callback as unknown as { authorization?: string }).authorization,
+      body,
+      {
+        runKind: runContext?.run?.kind,
+        signal,
+      },
+    );
   }
   // Gateway (Composio) and handler-mode platform ops: POST back through Agenta's /tools/call so
   // the secret stays server-side.
   const args = spec.contextBindings
-    ? applyContextBindings(dispatchArgs, spec.contextBindings, runContext)
+    ? applyContextBindings(dispatchArgs, spec.contextBindings, callContext)
     : dispatchArgs;
   return callAgentaTool(
     callback.endpoint,
-    callback.authorization,
+    typeof callback.credential === "function"
+      ? callback.credential()
+      : (callback as unknown as { authorization?: string }).authorization,
     spec.callRef ?? "",
     req.toolCallId,
     args,
-    { signal, timeoutMs: spec.timeoutMs, runKind: runContext?.run?.kind },
+    {
+      timeoutMs: spec.timeoutMs,
+      runKind: runContext?.run?.kind,
+      signal,
+      toolCallBudgetMs: callback.toolCallBudgetMs,
+    },
   );
 }
 
@@ -717,6 +759,7 @@ function isRelayFileName(name: string): boolean {
   return (
     name.endsWith(RELAY_REQ_SUFFIX) ||
     name.endsWith(RELAY_RES_SUFFIX) ||
+    name.endsWith(RELAY_CANCEL_SUFFIX) ||
     name.includes(`${RELAY_REQ_SUFFIX}.tmp.`) ||
     name.includes(`${RELAY_RES_SUFFIX}.tmp.`)
   );
@@ -797,6 +840,10 @@ export async function sweepStaleRelayFiles(
   }
 }
 
+/** Abort reasons of one relayed call: its writer withdrew it, or its turn ended. */
+const RELAY_WITHDRAWN = "relay_withdrawn";
+const RELAY_TURN_ENDED = "relay_turn_ended";
+
 /** The loop's wait outcome AT DISCOVERY time, for the stage=relay_pickup line. */
 type RelayWakeTag = "activity" | "timeout" | "closed" | "poll";
 
@@ -812,7 +859,7 @@ export function startToolRelay(
   host: RelayHost,
   relayDir: string,
   specs: ResolvedToolSpec[],
-  callback: ToolCallbackContext | undefined,
+  callback: ToolCallbackRuntime | undefined,
   runContext?: RunContext,
   clientToolRelay?: ClientToolRelay,
   guard?: RelayExecutionGuard,
@@ -833,9 +880,20 @@ export function startToolRelay(
     gatewayPolicy?: GatewayPolicy;
     /** The pause-capable gateway gate. Absent means a gateway call fails closed. */
     gatewayGate?: GatewayToolGate;
+    /** The harness's limit for one tool call, sent to the API (`harnessToolCallBudgetMs`). */
+    toolCallBudgetMs?: number;
   },
-): { ready: Promise<void>; stop: () => Promise<void> } {
+): {
+  ready: Promise<void>;
+  stop: (opts?: { abortInFlight?: boolean }) => Promise<void>;
+} {
   let active = true;
+  if (callback && opts?.toolCallBudgetMs) {
+    callback = { ...callback, toolCallBudgetMs: opts.toolCallBudgetMs };
+  }
+  // One abort per executing request, keyed by relay id. A writer that stops waiting leaves a
+  // cancel marker, and the loop aborts the call, so the API sees its request close.
+  const cancels = new Map<string, AbortController>();
   const log = opts?.log ?? (() => {});
   // Single switch between the two pause outcomes; defaults OFF so an un-flagged caller keeps Pi's
   // write-no-answer behavior.
@@ -881,6 +939,11 @@ export function startToolRelay(
   // waits on it. Parses, executes against the private spec, and publishes the
   // response (or the error) the in-sandbox writer is waiting on.
   const execute = async (id: string, raw: string): Promise<void> => {
+    const cancel = new AbortController();
+    cancels.set(id, cancel);
+    const signal = opts?.signal
+      ? AbortSignal.any([opts.signal, cancel.signal])
+      : cancel.signal;
     let res: RelayResponse;
     try {
       const req = JSON.parse(raw) as RelayRequest;
@@ -896,7 +959,7 @@ export function startToolRelay(
         opts?.authorizer,
         gatewaySeam,
         opts?.log,
-        opts?.signal,
+        signal,
       );
       if (text instanceof RelayRefusal) {
         // `ok: false` is what makes every transport call this an error. The in-sandbox client
@@ -917,8 +980,24 @@ export function startToolRelay(
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      cancels.delete(id);
+    }
+    // The writer withdrew the request and reads no answer: write none.
+    if (cancel.signal.aborted && cancel.signal.reason === RELAY_WITHDRAWN) {
+      log(`[relay] stage=relay_cancelled id=${id}`);
+      return;
     }
     await writeResponse(id, res);
+  };
+
+  // A cancel marker aborts the call it names, if it still runs, then goes away. One whose call
+  // already ended, or never started (the writer removed its unclaimed request), is only removed.
+  const withdraw = async (cancelName: string): Promise<void> => {
+    const id = cancelName.slice(0, -RELAY_CANCEL_SUFFIX.length);
+    cancels.get(id)?.abort(RELAY_WITHDRAWN);
+    const removed = await removeRelayFile(host, `${relayDir}/${cancelName}`);
+    if (!removed) removeFailed.add(cancelName);
   };
 
   // Pickup phase: read the request file, then clear it from the dir. The loop AWAITS
@@ -1059,8 +1138,13 @@ export function startToolRelay(
         // This iteration's pickup phases (and remove retries): all awaited below,
         // BEFORE the next wait, so no watch window arms over a lingering file.
         const pickups: Promise<void>[] = [];
+        let cancelNames: string[] = [];
         try {
           const names = await host.list(relayDir);
+          cancelNames = names.filter(
+            (name) =>
+              name.endsWith(RELAY_CANCEL_SUFFIX) && !removeFailed.has(name),
+          );
           // Retry earlier failed delete-on-pickup removals until gone from the listing.
           for (const name of [...removeFailed]) {
             if (!names.includes(name)) {
@@ -1083,6 +1167,10 @@ export function startToolRelay(
           // Transient (dir not created yet, or a poll raced sandbox teardown): retry.
         }
         if (pickups.length > 0) await Promise.allSettled(pickups);
+        // Cancels after pickups: a request and its cancel in one listing start, then abort.
+        if (cancelNames.length > 0) {
+          await Promise.allSettled(cancelNames.map((name) => withdraw(name)));
+        }
         // A safety-poll ("timeout") wake that FOUND work while the suspended watch
         // claimed healthy is a watch miss (plan decision 4): it feeds demotion.
         if (
@@ -1139,8 +1227,15 @@ export function startToolRelay(
 
   return {
     ready,
-    stop: async () => {
+    stop: async (stopOpts?: { abortInFlight?: boolean }) => {
       active = false;
+      // A turn the person stopped reads no more tool results, so a call still running for it
+      // (a `wait_for_sessions` can wait 10 minutes) is aborted rather than drained: the API sees
+      // its request close and a wait there consumes nothing. Each aborted call still answers its
+      // writer, with an error, so nothing waits out its own limit.
+      if (stopOpts?.abortInFlight) {
+        for (const cancel of cancels.values()) cancel.abort(RELAY_TURN_ENDED);
+      }
       // Close before awaiting the loop so a held 30 s safety-poll wait resolves
       // ("closed") immediately instead of pinning stop() on its timer.
       source?.close();

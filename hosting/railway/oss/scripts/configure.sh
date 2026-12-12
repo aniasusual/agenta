@@ -13,10 +13,12 @@ SKIP_UNSETS="${CONFIGURE_SKIP_UNSETS:-false}"
 
 POSTGRES_REF_NS="${RAILWAY_POSTGRES_REF_NS:-Postgres}"
 REDIS_SERVICE="${RAILWAY_REDIS_SERVICE:-redis}"
-AGENTA_AUTH_KEY="${AGENTA_AUTH_KEY:-replace-me}"
-AGENTA_CRYPT_KEY="${AGENTA_CRYPT_KEY:-replace-me}"
-AGENTA_SERVICES_INTERNAL_KEY="${AGENTA_SERVICES_INTERNAL_KEY:-replace-me}"
-AGENTA_RUNNER_TOKEN="${AGENTA_RUNNER_TOKEN:-replace-me}"
+# No defaults: this script writes these keys into every service, so a default would
+# overwrite the values an environment already has. main() stops when one is missing.
+AGENTA_AUTH_KEY="${AGENTA_AUTH_KEY:-}"
+AGENTA_CRYPT_KEY="${AGENTA_CRYPT_KEY:-}"
+AGENTA_SERVICES_INTERNAL_KEY="${AGENTA_SERVICES_INTERNAL_KEY:-}"
+AGENTA_RUNNER_TOKEN="${AGENTA_RUNNER_TOKEN:-}"
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-}"
 AGENTA_STORE_ACCESS_KEY="${AGENTA_STORE_ACCESS_KEY:-}"
 AGENTA_STORE_SECRET_KEY="${AGENTA_STORE_SECRET_KEY:-}"
@@ -340,13 +342,33 @@ clear_healthcheck() {
     printf "Healthcheck cleared for '%s'.\n" "$service"
 }
 
+# Stops before any change when a key is unset, blank or the placeholder `replace-me`.
+# The API and workers refuse to start with such a value, and writing it would replace
+# the value the environment already has. Export the environment's current values
+# (or new ones from `openssl rand -hex 32` for a new environment) and run again.
+require_configured_keys() {
+    local name value missing=""
+    for name in AGENTA_AUTH_KEY AGENTA_CRYPT_KEY AGENTA_SERVICES_INTERNAL_KEY AGENTA_RUNNER_TOKEN; do
+        # Trim the whole value (newlines too) for the check only; the key itself is unchanged.
+        value="${!name}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        if [ -z "$value" ] || [ "$value" = "replace-me" ]; then
+            missing="$missing $name"
+        fi
+    done
+    if [ -n "$missing" ]; then
+        printf "ERROR: these keys are unset, blank or 'replace-me':%s\n" "$missing" >&2
+        printf "Export the values the environment already uses (keep AGENTA_CRYPT_KEY unchanged, or stored secrets become unreadable). For a new environment, generate each one with: openssl rand -hex 32\n" >&2
+        exit 1
+    fi
+}
+
 main() {
     require_cmd railway
     require_railway_auth
 
-    if [ "$AGENTA_AUTH_KEY" = "replace-me" ] || [ "$AGENTA_CRYPT_KEY" = "replace-me" ] || [ "$AGENTA_SERVICES_INTERNAL_KEY" = "replace-me" ] || [ "$AGENTA_RUNNER_TOKEN" = "replace-me" ]; then
-        printf "WARNING: Using default placeholder secrets. Set AGENTA_AUTH_KEY, AGENTA_CRYPT_KEY, AGENTA_SERVICES_INTERNAL_KEY and AGENTA_RUNNER_TOKEN for production deployments.\n" >&2
-    fi
+    require_configured_keys
 
     railway_call link --project "$PROJECT_NAME" --environment "$ENV_NAME" --json >/dev/null
 
@@ -394,24 +416,11 @@ main() {
     local pg_sync_supertokens
     pg_sync_supertokens="postgresql://${pg_user_ref}:${pg_password_ref}@${pg_host_ref}:${pg_port_ref}/agenta_oss_supertokens"
 
-    set_vars web \
-        AGENTA_WEB_URL="https://${public_domain_ref}" \
-        AGENTA_API_URL="https://${public_domain_ref}/api" \
-        AGENTA_SERVICES_URL="https://${public_domain_ref}/services" \
-        AGENTA_AUTH_KEY="$AGENTA_AUTH_KEY" \
-        AGENTA_CRYPT_KEY="$AGENTA_CRYPT_KEY"
-
-    set_optional_vars web \
-        "POSTHOG_API_KEY=${POSTHOG_API_KEY:-}" \
-        "SENDGRID_API_KEY=${SENDGRID_API_KEY:-}"
-
     # bootstrap.sh creates web-mobile with every environment. An environment
-    # bootstrapped before that may still lack it; the web image now redirects
-    # phones to /m unconditionally (no gate), so a missing web-mobile there is
-    # a broken deploy, not a supported opt-out. Require it and point at the
-    # fix instead of silently configuring web without it.
+    # bootstrapped before that may still lack it, and web-mobile is the only
+    # frontend: the gateway sends / and /m to it. Require it and point at the fix.
     if ! railway service web-mobile >/dev/null 2>&1; then
-        printf "Service 'web-mobile' is missing from the Railway environment, but web now redirects phones to /m unconditionally.\n" >&2
+        printf "Service 'web-mobile' is missing from the Railway environment, and it is the only frontend.\n" >&2
         printf "Fix: re-run bootstrap.sh for this environment to create web-mobile, then re-run configure.sh.\n" >&2
         exit 1
     fi
@@ -448,13 +457,15 @@ main() {
         AGENTA_STORE_SIGNING_KEY="$AGENTA_STORE_SIGNING_KEY" \
         AGENTA_STORE_JWT_ISSUER="$store_jwt_issuer" \
         AGENTA_STORE_JWT_PRIVATE_KEY="$AGENTA_STORE_JWT_PRIVATE_KEY" \
+        AGENTA_DEPLOYMENT_METHOD=railway \
         RAILWAY_DEPLOYMENT_DRAINING_SECONDS=930
 
     unset_vars api AGENTA_LICENSE PORT SCRIPT_NAME REDIS_URI REDIS_URI_VOLATILE REDIS_URI_DURABLE SUPERTOKENS_CONNECTION_URI AGENTA_API_INTERNAL_URL ALEMBIC_CFG_PATH_CORE ALEMBIC_CFG_PATH_TRACING
 
     set_optional_vars api \
         "COMPOSIO_API_KEY=${COMPOSIO_API_KEY:-}" \
-        "AGENTA_STORE_NAMESPACE=${AGENTA_STORE_NAMESPACE:-}"
+        "AGENTA_STORE_NAMESPACE=${AGENTA_STORE_NAMESPACE:-}" \
+        "AGENTA_TELEMETRY_INSTANCE_KIND=${AGENTA_TELEMETRY_INSTANCE_KIND:-}"
 
     # The bundled store's entrypoint reads these to generate s3.json + iam.json. JWT_ISSUER is
     # the API URL its OIDC IAM fetches the JWKS from (it does NOT hold the private key).
@@ -527,6 +538,9 @@ main() {
 
     unset_vars worker-streams AGENTA_LICENSE REDIS_URI REDIS_URI_VOLATILE REDIS_URI_DURABLE SUPERTOKENS_CONNECTION_URI ALEMBIC_CFG_PATH_CORE ALEMBIC_CFG_PATH_TRACING AGENTA_API_URL AGENTA_API_INTERNAL_URL PORT SCRIPT_NAME
 
+    set_optional_vars worker-streams \
+        "AGENTA_TELEMETRY_INSTANCE_KIND=${AGENTA_TELEMETRY_INSTANCE_KIND:-}"
+
     set_vars worker-queues \
         AGENTA_WEB_URL="https://${public_domain_ref}" \
         AGENTA_SERVICES_URL="https://${public_domain_ref}/services" \
@@ -537,6 +551,9 @@ main() {
         POSTGRES_URI_SUPERTOKENS="$pg_sync_supertokens"
 
     unset_vars worker-queues AGENTA_LICENSE REDIS_URI REDIS_URI_VOLATILE REDIS_URI_DURABLE SUPERTOKENS_CONNECTION_URI ALEMBIC_CFG_PATH_CORE ALEMBIC_CFG_PATH_TRACING AGENTA_API_URL AGENTA_API_INTERNAL_URL PORT SCRIPT_NAME
+
+    set_optional_vars worker-queues \
+        "AGENTA_TELEMETRY_INSTANCE_KIND=${AGENTA_TELEMETRY_INSTANCE_KIND:-}"
 
     set_vars cron \
         AGENTA_WEB_URL="https://${public_domain_ref}" \
@@ -549,6 +566,9 @@ main() {
 
     unset_vars cron AGENTA_LICENSE REDIS_URI REDIS_URI_VOLATILE REDIS_URI_DURABLE SUPERTOKENS_CONNECTION_URI ALEMBIC_CFG_PATH_CORE ALEMBIC_CFG_PATH_TRACING AGENTA_API_URL AGENTA_API_INTERNAL_URL PORT SCRIPT_NAME
 
+    set_optional_vars cron \
+        "AGENTA_TELEMETRY_INSTANCE_KIND=${AGENTA_TELEMETRY_INSTANCE_KIND:-}"
+
     set_vars alembic \
         AGENTA_WEB_URL="https://${public_domain_ref}" \
         AGENTA_API_URL="https://${public_domain_ref}/api" \
@@ -560,9 +580,6 @@ main() {
         POSTGRES_URI_SUPERTOKENS="$pg_sync_supertokens"
 
     unset_vars alembic AGENTA_LICENSE REDIS_URI REDIS_URI_VOLATILE REDIS_URI_DURABLE SUPERTOKENS_CONNECTION_URI ALEMBIC_CFG_PATH_CORE ALEMBIC_CFG_PATH_TRACING AGENTA_API_INTERNAL_URL PORT SCRIPT_NAME
-
-    # The old gate keys are gone; clear any stale value.
-    unset_vars web AGENTA_MOBILE_GATE AGENTA_MOBILE_REVERSE_GATE AGENTA_MOBILE_ENABLED AGENTA_LICENSE PORT SCRIPT_NAME REDIS_URI REDIS_URI_VOLATILE REDIS_URI_DURABLE SUPERTOKENS_CONNECTION_URI AGENTA_API_INTERNAL_URL ALEMBIC_CFG_PATH_CORE ALEMBIC_CFG_PATH_TRACING
 
     set_vars supertokens \
         POSTGRES_URI_SUPERTOKENS="$pg_sync_supertokens" \
@@ -596,8 +613,8 @@ main() {
     # merely left unset, because an earlier run of this script may have stored
     # one. The template declares the same policy (template/template.json).
     #
-    # gateway: it proxies / to web, and the web app answers / with a 308
-    # redirect to /w (web/oss/next.config.ts). Railway counts a 308 as a
+    # gateway: it proxies / to web-mobile, which answers / with a 307
+    # redirect to /m (web/mobile/next.config.ts). Railway counts a 307 as a
     # failed probe, so the deployment never goes green. The gateway can carry
     # a healthcheck again once the wrapper image serves its own 200 endpoint,
     # for example location = /healthz.

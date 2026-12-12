@@ -22,13 +22,16 @@ from oss.src.core.access.dtos import (
     PrincipalKind,
     ResourceKind,
     ResourceRef,
+    RunContext,
     RunEnvelope,
+    RunOrigin,
 )
 from oss.src.core.access.permissions.types import Permission
 from oss.src.core.sessions.types import SessionReference
 from oss.src.core.sharing.types import AdmissionDenied
 from oss.src.core.workflows.dtos import AGENT_REFERENCE_KEYS
 from oss.src.core.workflows.types import AgentReferenceUnresolved
+from oss.src.dbs.redis.sessions.contract import validate_session_id
 from oss.src.utils.logging import get_module_logger
 
 if TYPE_CHECKING:  # pragma: no cover - types only, no import cycle at runtime
@@ -47,6 +50,82 @@ CHANNEL_TURN_BOUNDARY = "channel_turn"
 TRIGGER_DISPATCH_BOUNDARY = "trigger_dispatch"
 CHILD_RUN_BOUNDARY = "child_run"
 TEMPLATE_START_BOUNDARY = "template_start"
+
+
+async def session_allowed(
+    *,
+    envelope: RunEnvelope,
+    session_id: str,
+    action: Permission,
+) -> bool:
+    """Whether the envelope's run authority may do `action` (`VIEW_SESSIONS` or
+    `RUN_SESSIONS`) on the session, decided now. An id with no session row in the
+    authority's project is decided by the project role alone (the resource rules answer
+    only for an existing row), and a deleted private session is refused."""
+
+    from oss.src.core.access.service import get_access_service  # noqa: PLC0415
+
+    authority = envelope.authority
+    decision = await get_access_service().decide(
+        authority=authority,
+        principal=authority.principal,
+        action=action,
+        resource=ResourceRef(kind=ResourceKind.SESSION, id=str(session_id)),
+        context=envelope.context,
+    )
+    return decision.allowed
+
+
+async def bind_run_session(
+    *,
+    envelope: RunEnvelope,
+    session_id: Optional[str],
+) -> Optional[str]:
+    """The `run_session_id` claim a mint of a run credential for this envelope may
+    write, or None. The one decision for every mint (design D31).
+
+    The claim names the session when the run authority has `RUN_SESSIONS` on it, or
+    when no session row with that id exists yet in the envelope's project: a first
+    message creates its session after the credential is minted. Otherwise, and for an
+    id the session store would refuse, the credential names no session and every
+    session op refuses it. A renewal does not call this: it copies the claim."""
+
+    if not session_id or not validate_session_id(session_id):
+        return None
+    allowed = await session_allowed(
+        envelope=envelope,
+        session_id=session_id,
+        action=Permission.RUN_SESSIONS,
+    )
+    return session_id if allowed else None
+
+
+async def agent_check_context(
+    *, envelope: RunEnvelope, session_id: Optional[str]
+) -> RunContext:
+    """The run context that the agent check (rule A2, `RUN_WORKFLOWS` on the agent)
+    reads, at the admission and at the run credential's `run_agent_id` claim. A
+    `schedule` run of a channel binding in that binding's own channel session (a
+    wake-up, or a "still running" schedule, set from that channel) is checked as the
+    binding's own channel turn. Every other run, and every session check, keep the
+    run's own context."""
+
+    context = envelope.context
+    if not session_id or context.origin != RunOrigin.SCHEDULE:
+        return context
+    from oss.src.core.sharing.service import get_sharing_service  # noqa: PLC0415
+
+    if not await get_sharing_service().is_own_channel_schedule_run(
+        principal=envelope.authority.principal,
+        context=context,
+        project_id=envelope.authority.project_id,
+        session_id=session_id,
+    ):
+        return context
+    principal = envelope.authority.principal
+    return context.model_copy(
+        update={"origin": RunOrigin.INSTALLATION, "origin_id": str(principal.id)}
+    )
 
 
 class RunAdmission:
@@ -134,7 +213,9 @@ class RunAdmission:
                 principal=principal,
                 action=Permission.RUN_WORKFLOWS,
                 resource=agent,
-                context=envelope.context,
+                context=await agent_check_context(
+                    envelope=envelope, session_id=session_id
+                ),
             )
             if not decision.allowed:
                 # A private agent is hidden from everyone but its owner.

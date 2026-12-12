@@ -4,6 +4,11 @@ module asserts the router's delegation and its exception-to-HTTP mapping,
 never a real create/verify flow (that is `test_channels_connection_write_path.py`).
 """
 
+from uuid import UUID as _PrincipalId
+
+from oss.src.core.access.dtos import PrincipalKind, PrincipalRef
+
+
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -46,6 +51,10 @@ def _make_request(project_id, user_id, method="POST") -> Request:
     request = Request(scope)
     request.state.project_id = str(project_id)
     request.state.user_id = str(user_id)
+    # The caller is a person (channel setup refuses a request with no person).
+    request.state.principal = PrincipalRef(
+        kind=PrincipalKind.HUMAN, id=_PrincipalId(str(request.state.user_id))
+    )
     return request
 
 
@@ -193,6 +202,33 @@ async def test_edit_channel_connection_400s_on_a_path_body_id_mismatch():
     assert exc_info.value.status_code == 400
 
 
+async def test_edit_channel_connection_maps_an_invalid_setup_field_to_400():
+    service = AsyncMock()
+    service.edit_connection.side_effect = ChannelSetupFieldInvalid(
+        channel="bridge",
+        field="delivery_url",
+        message="connection.data.delivery_url is invalid: URL must use https.",
+    )
+    router = _router(service)
+    request = _make_request(uuid4(), uuid4(), method="PUT")
+    connection_id = uuid4()
+    body = ChannelConnectionEditRequest(
+        connection=ChannelConnectionEdit(
+            id=connection_id,
+            data={"delivery_url": "http://127.0.0.1:8080/deliver"},
+        )
+    )
+
+    with _patched_access(True):
+        with pytest.raises(HTTPException) as exc_info:
+            await router.edit_channel_connection(
+                request, connection_id=connection_id, body=body
+            )
+
+    assert exc_info.value.status_code == 400
+    assert "delivery_url" in exc_info.value.detail
+
+
 async def test_archive_channel_connection_states_nothing_changed_on_the_platform():
     connection = _connection()
     service = AsyncMock()
@@ -273,6 +309,24 @@ async def test_fetch_channel_connection_setup_delegates_and_builds_the_request_u
     assert response.count == 1
     _, kwargs = service.get_connection_setup.await_args
     assert kwargs["request_url"].endswith("/channels/slack/events/")
+
+
+async def test_fetch_channel_connection_setup_names_the_app_after_the_connection():
+    connection = _connection()
+    connection.name = "Support bot"
+    service = AsyncMock()
+    service.fetch_connection.return_value = connection
+    service.get_connection_setup.return_value = ChannelSetup()
+    router = _router(service)
+    request = _make_request(uuid4(), uuid4(), method="GET")
+
+    with _patched_access(True):
+        await router.fetch_channel_connection_setup(
+            request, connection_id=connection.id
+        )
+
+    _, kwargs = service.get_connection_setup.await_args
+    assert kwargs["identity"].name == "Support bot"
 
 
 async def test_fetch_channel_connection_setup_404s_on_a_missing_connection():

@@ -8,8 +8,10 @@ from oss.src.core.shared.dtos import (
     Header,
     Identifier,
     Lifecycle,
+    Reference,
     Slug,
 )
+from oss.src.core.sharing.dtos import AccessPolicy
 
 
 class MountData(BaseModel):
@@ -35,6 +37,11 @@ class Mount(Identifier, Slug, Header, Lifecycle):
     flags: MountFlags = Field(default_factory=MountFlags)
     tags: Optional[Dict[str, Any]] = None
     meta: Optional[Dict[str, Any]] = None
+    #
+    # The drive's sharing policy. Only `POST /mounts/query` sets it.
+    access: Optional[AccessPolicy] = None
+    # The agents the caller can see that use the drive. Only `POST /mounts/query` sets it.
+    used_by: Optional[List[Reference]] = None
 
 
 class MountCreate(Slug, Header):
@@ -54,16 +61,18 @@ class MountEdit(Identifier, Header):
 
 
 class MountScope(BaseModel):
-    """What a mount belongs to: a session, an agent (artifact id), or neither (a
-    project mount). Set at creation and never changed."""
+    """Which mount a check names: by `id`, or (for a mount not created yet) by the
+    session it will belong to."""
 
+    id: Optional[UUID] = None
     session_id: Optional[str] = None
-    agent_id: Optional[str] = None
 
 
 class MountQuery(BaseModel):
+    # Absent means only drives that belong to no session.
     session_id: Optional[str] = None
     agent_id: Optional[str] = None
+    slugs: Optional[List[str]] = None
     include_archived: bool = False
 
 
@@ -113,6 +122,8 @@ class MountFileContent(BaseModel):
     path: str
     content: str
     etag: Optional[str] = None
+    # False when the bytes are not valid UTF-8; `content` then holds U+FFFD for each bad byte.
+    is_utf8: bool = True
 
 
 class MountFileSeed(BaseModel):

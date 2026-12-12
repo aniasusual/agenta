@@ -14,13 +14,14 @@ import type { ClientToolVerdict, Responder } from "../../src/responder.ts";
 import {
   ApprovalResponder,
   ConversationDecisions,
-  extractApprovalDecisions,
   extractClientToolOutputs,
 } from "../../src/responder.ts";
+import { answeredDecisions } from "../utils/answered-decisions.ts";
 import type { ClientToolRelayRequest } from "../../src/tools/client-tool-relay.ts";
 import {
   bareToolName,
   buildClientToolRelay,
+  internalToolName,
   createToolCallCorrelationIndex,
   emitClientToolInteraction,
   relayWritesPausedAnswer,
@@ -30,6 +31,16 @@ describe("bareToolName", () => {
   it("strips Claude and Codex MCP prefixes at the first server boundary", () => {
     assert.equal(bareToolName("mcp__agenta-tools__foo"), "foo");
     assert.equal(bareToolName("mcp.agenta-tools.foo"), "foo");
+  });
+});
+
+describe("internalToolName", () => {
+  it("names a tool the runner serves, and nothing for another MCP server's tool", () => {
+    assert.equal(internalToolName("mcp__agenta-tools__foo"), "foo");
+    assert.equal(internalToolName("mcp.agenta-tools.foo"), "foo");
+    assert.equal(internalToolName("foo"), "foo"); // a Pi custom tool
+    assert.equal(internalToolName("mcp__external__foo"), undefined);
+    assert.equal(internalToolName("mcp.external.foo"), undefined);
   });
 });
 
@@ -209,6 +220,39 @@ describe("createToolCallCorrelationIndex", () => {
     index.record({ sessionUpdate: "tool_call", toolCallId: "id-1", title: "t" });
     assert.equal(index.lookup("t", {}), "id-1");
     assert.equal(index.lookup("t", {}), undefined, "a re-sent frame does not enqueue twice");
+  });
+
+  it("prefers the caller's recorded tool-call id over the oldest call of the same name", () => {
+    // A resumed turn replays an approved `run_tool` call; allowed calls never consume their
+    // entry. The next `run_tool` that parks must attach its card to ITS OWN call, not to the
+    // finished replay, or the chat never shows the card.
+    const index = createToolCallCorrelationIndex();
+    index.record({ sessionUpdate: "tool_call", toolCallId: "replayed", title: "run_tool" });
+    index.record({ sessionUpdate: "tool_call", toolCallId: "parking", title: "run_tool" });
+    assert.equal(
+      index.lookup("run_tool", { tool: "GET_ITEM" }, "parking"),
+      "parking",
+    );
+    assert.equal(
+      index.lookup("run_tool", { tool: "GET_ITEM" }),
+      "replayed",
+      "the exact id was consumed, so the name fallback moves on",
+    );
+  });
+
+  it("never resolves to a call that already finished, even without a recorded caller id", () => {
+    // MCP handlers mint a random id when the harness sends none, so the exact-id path misses.
+    const index = createToolCallCorrelationIndex();
+    index.record({ sessionUpdate: "tool_call", toolCallId: "replayed", title: "run_tool" });
+    index.record({ sessionUpdate: "tool_call_update", toolCallId: "replayed", status: "completed" });
+    index.record({ sessionUpdate: "tool_call", toolCallId: "parking", title: "run_tool" });
+    assert.equal(index.lookup("run_tool", { tool: "GET_ITEM" }, "minted-uuid"), "parking");
+  });
+
+  it("falls back to name matching when the caller's id was never recorded (Pi relay ids)", () => {
+    const index = createToolCallCorrelationIndex();
+    index.record({ sessionUpdate: "tool_call", toolCallId: "acp-1", title: "t" });
+    assert.equal(index.lookup("t", {}, "relay-minted"), "acp-1");
   });
 
   it("does NOT index under the ACP kind (a category, not a name)", () => {
@@ -433,7 +477,7 @@ describe("buildClientToolRelay with the real responder (history-driven)", () => 
     const responder = new ApprovalResponder(
       { default: "allow", rules: [] },
       new ConversationDecisions(
-        extractApprovalDecisions(request),
+        answeredDecisions(request),
         extractClientToolOutputs(request),
       ),
     );

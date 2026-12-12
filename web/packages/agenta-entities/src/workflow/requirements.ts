@@ -25,7 +25,7 @@ export const agentRequirementSchema = z.object({
             ask: z.object({role: z.string()}).passthrough().nullish(),
         })
         .nullish(),
-    detail: z.object({code: z.string()}).passthrough().nullish(),
+    detail: z.object({code: z.string(), message: z.string().nullish()}).passthrough().nullish(),
 })
 
 export const agentRequirementsSchema = z.object({
@@ -51,23 +51,11 @@ export type AgentRequirementsResult = z.infer<typeof agentRequirementsSchema>
 /** The run failure class and the delivery skip reason the server uses for this problem. */
 export const AGENT_NEEDS_SETUP_CODE = "agent_needs_setup"
 
-export const NEEDS_SETUP_LABEL = "Needs setup"
-export const AGENT_NEEDS_SETUP_TITLE = "This agent needs setup"
-export const MODEL_NEEDS_SETUP_MESSAGE = "The model needs setup before this agent can run."
-export const MODEL_SETUP_PLACEHOLDER = "Set up the model to send messages"
-
-const REASON_LABELS: Record<string, string> = {
-    not_chosen: "No account chosen",
-    not_found: "Not found in this project",
-    not_shared: "Not shared with this project",
-    turned_off: "Turned off",
-    needs_sign_in: "Sign-in expired",
-    not_available: "No longer available",
-}
-
-/** The second line under the tag; null for a reason this client has no words for. */
-export const needsSetupReasonLabel = (reason: string | null | undefined): string | null =>
-    (reason && REASON_LABELS[reason]) || null
+/**
+ * The server's general sentence for that problem (`AGENT_NEEDS_SETUP_MESSAGE` in the SDK). A
+ * failure with any other text names the exact fix, which the client shows instead.
+ */
+export const AGENT_NEEDS_SETUP_MESSAGE = "The model needs setup before this agent can run."
 
 /** A config path relative to the agent template (`agent.tools[2].connection` -> `tools[2].connection`). */
 const templatePath = (path: string): string =>
@@ -108,6 +96,10 @@ export const requirementForItem = (
 export const modelRequirement = (
     requirements: readonly AgentRequirementItem[],
 ): AgentRequirementItem | undefined => requirements.find((req) => req.blocks_run)
+
+/** The server's exact fix for a requirement, when it wrote one for the person. */
+export const requirementFixMessage = (req: AgentRequirementItem | undefined): string | undefined =>
+    req?.detail?.message?.trim() || undefined
 
 /** Whether the viewer can act on a requirement: edit the agent, or sign in again. */
 export const canFixRequirement = (req: AgentRequirementItem | undefined): boolean =>

@@ -61,7 +61,7 @@ async def _authorize_project_id(
         raise FORBIDDEN_EXCEPTION
 
     if not await check_action_access(
-        user_uid=str(raw_state_user_id),
+        user_uid=request.state.user_id,
         project_id=str(authorized_project_id),
         permission=permission,
     ):

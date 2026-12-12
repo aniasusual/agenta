@@ -20,6 +20,8 @@ import {projectIdAtom} from "@agenta/shared/state"
 import type {UIMessage} from "ai"
 import {getDefaultStore} from "jotai"
 
+import {childUpdateOfRecord, type ChildUpdate} from "./childUpdate"
+
 /**
  * Replay adapter — durable session-record `AgentEvent`s → v6 `UIMessage[]`.
  *
@@ -114,6 +116,8 @@ interface DraftMessage {
     runErrorCode?: string
     /** The terminal `done` carried `stopReason:"cancelled"` — a user Stop, not a failure. */
     runStopped?: boolean
+    /** A user row whose turn a child update started: the server part its record carries. */
+    childUpdate?: ChildUpdate
 }
 
 interface TranscriptIndex {
@@ -371,6 +375,37 @@ function applyInteractionRowStates(
     return changed
 }
 
+/**
+ * A gate the runner never saved a row for, in a paused turn that a later user turn followed. That
+ * later turn's start cancels every older unanswered row, so a saved gate there would replay as a
+ * cancelled row. With no row nothing cancels it, and left `approval-requested` it stays docked
+ * above the composer for good. It settles the way a cancelled row does. An empty map (a session
+ * with no rows, or a failed rows read) settles it too: no row stays pending past a later user
+ * turn, so the read has nothing to add. Only a row read as pending keeps its gate open.
+ */
+function settleLostApprovals(drafts: DraftMessage[], rowStates: SessionInteractionRowStates) {
+    const saved = new Set<string>()
+    for (const row of rowStates.values()) {
+        saved.add(row.token)
+        if (row.toolCallId) saved.add(row.toolCallId)
+    }
+    let laterUserTurn = false
+    for (let i = drafts.length - 1; i >= 0; i--) {
+        const draft = drafts[i]
+        if (draft.role === "user") laterUserTurn = true
+        if (!laterUserTurn || !draft.paused) continue
+        for (const part of draft.parts) {
+            const approvalId = (part.approval as {id?: unknown} | undefined)?.id
+            if (
+                part.state === "approval-requested" &&
+                !saved.has(approvalId as string) &&
+                !saved.has(part.toolCallId as string)
+            )
+                part.state = "output-denied"
+        }
+    }
+}
+
 /** Apply row lifecycle changes to an already-rendered transcript without waiting for a record. */
 export function reconcileInteractionRowStates(
     messages: UIMessage[],
@@ -607,6 +642,52 @@ function applyEvent(
                         toolCallId,
                         approvalId: str(payload.id),
                         manifest: reqPayload.manifest,
+                    },
+                })
+            }
+            // The server preview of an agent write rides the same event: the card shows its old
+            // and new values from the records the durable send path renders.
+            if (reqPayload.preview !== undefined) {
+                draft.parts.push({
+                    type: "data-approval-preview",
+                    id: `${toolCallId}:preview`,
+                    data: {toolCallId, approvalId: str(payload.id), preview: reqPayload.preview},
+                })
+            }
+            // A gateway `run_tool` gate's integration, configured tool key and account, as the
+            // live egress sends them (stream.py `data-approval-gateway-tool`): the card's grant
+            // writes that entry's policy under that key. The runner names the key `tool`.
+            if (typeof reqPayload.integration === "string" && typeof reqPayload.tool === "string") {
+                draft.parts.push({
+                    type: "data-approval-gateway-tool",
+                    id: `${toolCallId}:gateway-tool`,
+                    data: {
+                        toolCallId,
+                        approvalId: str(payload.id),
+                        gatewayTool: {
+                            integration: reqPayload.integration,
+                            toolKey: reqPayload.tool,
+                            ...(typeof reqPayload.account === "string"
+                                ? {account: reqPayload.account}
+                                : {}),
+                        },
+                    },
+                })
+            }
+            // A user MCP tool's server and the tool name that server advertises, as the live
+            // egress sends them (stream.py `data-approval-mcp-tool`): the card's grant writes that
+            // server's per-tool policy under that name.
+            if (
+                typeof reqPayload.mcpServer === "string" &&
+                typeof reqPayload.mcpToolName === "string"
+            ) {
+                draft.parts.push({
+                    type: "data-approval-mcp-tool",
+                    id: `${toolCallId}:mcp-tool`,
+                    data: {
+                        toolCallId,
+                        approvalId: str(payload.id),
+                        mcpTool: {server: reqPayload.mcpServer, toolName: reqPayload.mcpToolName},
                     },
                 })
             }
@@ -847,6 +928,10 @@ export function transcriptToMessages(
             if (Number.isFinite(at)) current.createdAt = at
         }
         if (traceId && !current.traceId) current.traceId = traceId
+        if (role === "user") {
+            const childUpdate = childUpdateOfRecord(row)
+            if (childUpdate) current.childUpdate = childUpdate
+        }
         applyEvent(current, p, index, row.session_id, row.project_id)
         if (
             p.type === "error" &&
@@ -859,6 +944,7 @@ export function transcriptToMessages(
 
     // Recorded results win; otherwise saved answers, neutral terminal state, then pending.
     applyInteractionRowStates(index, options?.interactionRowStates)
+    if (options?.interactionRowStates) settleLostApprovals(drafts, options.interactionRowStates)
 
     // A finished turn (done, not paused, or cancelled) runs no more tools.
     for (const d of drafts) {
@@ -906,6 +992,7 @@ export function transcriptToMessages(
             // one here from records would change what `latestTurnId` reports.
             if (d.role === "user" && d.executionId) metadata.turnId = d.executionId
             if (d.role === "user" && d.createdAt !== undefined) metadata.createdAt = d.createdAt
+            if (d.role === "user" && d.childUpdate) metadata.childUpdate = d.childUpdate
             if (d.runError && !d.runStopped)
                 metadata.runError = {
                     message: d.runError,

@@ -235,6 +235,65 @@ describe("mountHarnessSessionDirs (S4, remote-only)", () => {
     assert.deepEqual(mountedPaths, ["/home/agent/.claude/projects"]);
   });
 
+  it("takes each dir's endpoint from endpointFor when given, and skips a dir it refuses", async () => {
+    const mounted: Array<{ path: string; endpoint: string | undefined }> = [];
+    await mountHarnessSessionDirs(
+      { runProcess: async () => ({ exitCode: 0 }) },
+      "sess-1",
+      [
+        { name: "claude-projects", path: "/home/agent/.claude/projects" },
+        { name: "pi-sessions", path: "/home/agent/.pi/agent/sessions" },
+      ],
+      "https://ignored.example",
+      {
+        apiBase: "http://api:8000",
+        authorization: "ApiKey abc",
+        log: SILENT,
+        signSessionMountCredentials: async (_s, _d, name) => ({
+          endpoint: `http://${name}`,
+          region: "us-east-1",
+          bucket: "b",
+          prefix: `p/${name}`,
+          accessKey: "AK",
+          secretKey: "SK",
+        }),
+        endpointFor: async (creds) => (creds.endpoint === "http://pi-sessions" ? null : "https://tunnel.example"),
+        mountStorageRemote: async (_sandbox, path, _creds, deps) => {
+          mounted.push({ path, endpoint: deps.endpoint });
+          return true;
+        },
+      },
+    );
+    assert.deepEqual(mounted, [{ path: "/home/agent/.claude/projects", endpoint: "https://tunnel.example" }]);
+  });
+
+  it("returns the credential expiry of each dir it mounted, and none for a failed mount", async () => {
+    const expiries = await mountHarnessSessionDirs(
+      { runProcess: async () => ({ exitCode: 0 }) },
+      "sess-1",
+      [
+        { name: "a", path: "/a" },
+        { name: "b", path: "/b" },
+      ],
+      undefined,
+      {
+        apiBase: "http://api:8000",
+        authorization: "ApiKey abc",
+        log: SILENT,
+        signSessionMountCredentials: async (_s, _d, name) => ({
+          region: "us-east-1",
+          bucket: "b",
+          prefix: `p/${name}`,
+          accessKey: "AK",
+          secretKey: "SK",
+          expiresAt: `2030-01-0${name === "a" ? 1 : 2}T00:00:00Z`,
+        }),
+        mountStorageRemote: async (_sandbox, path) => path === "/a",
+      },
+    );
+    assert.deepEqual(expiries, ["2030-01-01T00:00:00Z"]);
+  });
+
   it("is a no-op for an empty dir list", async () => {
     let called = false;
     const sandbox = { runProcess: async () => ({ exitCode: 0 }) };
@@ -357,12 +416,39 @@ describe("mountStorage", () => {
     // -f keeps geesefs foreground (tracked child). Without it the detached daemon dies under
     // write-heavy load (git clone) and the mount goes ENOTCONN.
     assert.ok(seenArgs.includes("-f"));
+    // The runner container's fuse may be fuse 3, which has no `nonempty` option.
+    assert.ok(!seenArgs.includes("nonempty"));
     // Credentials ride the child env, never the argv (no key leak to the process table).
     assert.equal(seenEnv.AWS_ACCESS_KEY_ID, "SCOPED-AK");
     assert.equal(seenEnv.AWS_SECRET_ACCESS_KEY, "SCOPED-SK");
     assert.equal(seenEnv.AWS_SESSION_TOKEN, "SCOPED-TOK");
     assert.ok(!seenArgs.some((a) => a.includes("SCOPED-AK")));
     assert.ok(!seenArgs.some((a) => a.includes("SCOPED-SK")));
+  });
+
+  it("mounts read-only with -o ro only when asked", async () => {
+    const argsFor = async (readOnly?: boolean) => {
+      let seenArgs: string[] = [];
+      await mountStorage("/work/cwd", CREDS, {
+        checkMounted: notMountedThenAlive(),
+        runGeesefs: async (args) => {
+          seenArgs = args;
+        },
+        unmountDeps: {
+          runUnmount: async () => {},
+          checkMountpoint: async () => "gone",
+        },
+        ...(readOnly === undefined ? {} : { geesefs: { readOnly } }),
+        log: SILENT,
+      });
+      return seenArgs;
+    };
+    const ro = await argsFor(true);
+    const roAt = ro.indexOf("ro");
+    assert.ok(roAt > 0 && ro[roAt - 1] === "-o");
+    assert.deepEqual(ro.slice(-2), ["agenta-store:mounts/proj-1/mount-9", "/work/cwd"]);
+    assert.ok(!(await argsFor()).includes("ro"));
+    assert.ok(!(await argsFor(false)).includes("ro"));
   });
 
   it("omits --endpoint for AWS S3 (empty endpoint)", async () => {
@@ -949,13 +1035,16 @@ describe("mountStorageRemote", () => {
     assert.equal(call!.command, "sh");
     const script = call!.args![1]!;
     const order = [
+      "[ -c '/dev/fuse' ]",
       "fusermount -u",
       "mkdir -p",
       "geesefs --log-file",
       "mountpoint -q",
     ].map((needle) => script.indexOf(needle));
     assert.ok(order.every((i) => i >= 0));
-    assert.deepEqual([...order].sort((x, y) => x - y), order, "detach, mkdir, start, poll");
+    assert.deepEqual([...order].sort((x, y) => x - y), order, "device check, detach, mkdir, start, poll");
+    // A failed turn can leave files in the bare mountpoint, which fuse 2 refuses without this.
+    assert.ok(script.includes("'-o' 'nonempty'"));
     // Tunnel endpoint overrides the in-network one.
     assert.ok(script.includes("--endpoint' 'https://abc.ngrok.io"));
     assert.ok(script.includes("agenta-store:mounts/proj-1/mount-9"));
@@ -991,6 +1080,21 @@ describe("mountStorageRemote", () => {
     assert.ok(execs[1]!.includes("fusermount -u '/home/sandbox/work'"));
     assert.ok(execs[1]!.includes("umount -l '/home/sandbox/work'"));
     assert.match(logs.join("\n"), /remote mount not alive.*access denied/);
+  });
+
+  it("logs the script output the sandbox daemon returns as stdout", async () => {
+    const logs: string[] = [];
+    const sandbox = {
+      runProcess: async (opts: { args?: string[] }) =>
+        isMountScript(opts)
+          ? { exitCode: REMOTE_MOUNT_NOT_ALIVE_EXIT, stdout: "the sandbox has no FUSE device (/dev/fuse)" }
+          : { exitCode: 0 },
+    };
+    const ok = await mountStorageRemote(sandbox, "/home/sandbox/work", CREDS, {
+      log: (m) => logs.push(m),
+    });
+    assert.equal(ok, false);
+    assert.match(logs.join("\n"), /remote mount not alive.*geesefs: the sandbox has no FUSE device/);
   });
 
   it("returns false and detaches on any other non-zero exit (no throw)", async () => {
@@ -1053,6 +1157,7 @@ describe("remoteMountScript in a real shell", () => {
     lsHangs?: boolean;
     mountpointHangs?: boolean;
     aliveSeconds: number;
+    noFuseDevice?: boolean;
   }) => {
     const dir = mkdtempSync(join(tmpdir(), "agenta-remote-mount-"));
     const bin = join(dir, "bin");
@@ -1071,7 +1176,9 @@ describe("remoteMountScript in a real shell", () => {
         `[ $n -ge ${opts.aliveAfterProbes ?? 1_000_000} ]`,
     );
     if (opts.lsHangs) stub("ls", "sleep 30");
-    const script = remoteMountScript(cwd, ["--endpoint", "http://x", "b:p", cwd], join(dir, "g.log"), opts.aliveSeconds);
+    // /dev/null stands in for /dev/fuse: both are character devices, and every host has /dev/null.
+    const device = opts.noFuseDevice ? join(dir, "no-fuse") : "/dev/null";
+    const script = remoteMountScript(cwd, ["--endpoint", "http://x", "b:p", cwd], join(dir, "g.log"), opts.aliveSeconds, device);
     const started = Date.now();
     const r = spawnSync("sh", ["-c", script], {
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
@@ -1108,6 +1215,15 @@ describe("remoteMountScript in a real shell", () => {
     assert.ok(r.probes >= 2, `probed ${r.probes} times`);
     assert.ok(r.elapsed < 5_000, `took ${r.elapsed} ms`);
     assert.match(r.stdout, /geesefs log line/);
+  });
+
+  it("stops at once, before geesefs, when the sandbox has no FUSE device", () => {
+    const r = withStubs({ aliveSeconds: 10, noFuseDevice: true });
+    assert.equal(r.status, REMOTE_MOUNT_NOT_ALIVE_EXIT);
+    assert.match(r.stdout, /the sandbox has no FUSE device/);
+    assert.equal(r.geesefs, "", "geesefs never started");
+    assert.equal(r.probes, 0);
+    assert.ok(r.elapsed < 2_000, `took ${r.elapsed} ms`);
   });
 
   it("stops after two hung ls probes in a row", { timeout: 20_000 }, () => {

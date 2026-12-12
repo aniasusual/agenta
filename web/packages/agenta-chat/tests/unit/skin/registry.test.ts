@@ -121,6 +121,7 @@ describe("toolDisplay registry — resolveToolDisplay fallback chain", () => {
             detail: undefined,
             summary: undefined,
             verb: {running: "Adding", done: "Added"},
+            frame: {running: "Adding {{object}}", done: "Added {{object}}"},
             icon: "gateway",
         })
     })
@@ -139,6 +140,7 @@ describe("toolDisplay registry — resolveToolDisplay fallback chain", () => {
             detail: undefined,
             summary: undefined,
             verb: {running: "Searching", done: "Searched"},
+            frame: {running: "Searching {{object}}", done: "Searched {{object}}"},
             icon: "mcp",
         })
     })
@@ -155,6 +157,7 @@ describe("toolDisplay registry — resolveToolDisplay fallback chain", () => {
             detail: undefined,
             summary: undefined,
             verb: undefined,
+            frame: undefined,
             icon: "platform",
         })
     })
@@ -365,5 +368,27 @@ describe("channel tools read as Agenta's own platform tools", () => {
         expect(display.source).toBeUndefined()
         expect(display.sourceKey).toBeUndefined()
         expect(display.icon).toBe("platform")
+    })
+})
+
+// Drives were renamed volumes. The ops keep their wire names, and every word a person
+// reads (the step label and the approval card, which shares its running form) says "volume".
+describe("drive ops read as volumes", () => {
+    it.each([
+        ["create_drive", "Creating a volume", "Created a volume"],
+        ["write_drive", "Writing to a volume", "Wrote to a volume"],
+        ["read_drive", "Reading a volume", "Read a volume"],
+        ["list_drives", "Checking volumes", "Checked volumes"],
+        ["list_agent_drives", "Checking an agent's volumes", "Checked an agent's volumes"],
+    ])("%s says %s / %s", (op, running, done) => {
+        const display = resolveToolDisplay(op)
+        expect(display.activity.running).toBe(running)
+        expect(display.activity.done).toBe(done)
+    })
+
+    it("names the volume op the same way through the MCP prefix", () => {
+        const display = resolveToolDisplay("mcp__agenta-tools__create_drive")
+        expect(display.activity.done).toBe("Created a volume")
+        expect(display.activity.running).toBe("Creating a volume")
     })
 })

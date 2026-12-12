@@ -3,7 +3,8 @@
  *
  * They ride `_meta.claudeCode.options`, which `claude-agent-acp` spreads into the SDK `query()`
  * options. The adapter appends its own `disallowedTools` (`AskUserQuestion` when the client has
- * no form elicitation) to ours and merges `env` over its process env.
+ * no form elicitation) to ours, merges `env` over its process env, and merges `settings` over the
+ * settings it builds from `CLAUDE_MODEL_CONFIG`.
  */
 import { claudeThinkingMeta, type ClaudeThinkingMeta } from "./claude-thinking.ts";
 
@@ -62,11 +63,35 @@ export const CLAUDE_SESSION_ENV = {
   ENABLE_CLAUDEAI_MCP_SERVERS: "false",
 } as const;
 
+/**
+ * Claude Code settings for the session, passed as the SDK `settings` option. The adapter applies
+ * them in Claude Code's programmatic settings tier, above the user and project settings files.
+ *
+ * `attribution` with empty strings stops Claude Code from adding its "Generated with Claude Code"
+ * line to pull request descriptions and its `Co-Authored-By` trailer to commits. The object form
+ * is used because older Claude Code versions reject a boolean here.
+ */
+export const CLAUDE_SESSION_SETTINGS = {
+  attribution: { commit: "", pr: "" },
+} as const;
+
+/**
+ * The initial ACP config options of a Claude session, sent as `configOptions` on
+ * `session/new` and `session/load`. Since claude-agent-acp 0.101.0 a session with no
+ * `permissions.defaultMode` setting starts in Claude Code's `auto` mode, where Claude Code decides
+ * tool permissions itself and does not ask the client. The runner's permission plan answers every
+ * permission request, so the session starts in `default`, which asks.
+ */
+export const CLAUDE_INITIAL_CONFIG_OPTIONS: ReadonlyArray<{ configId: string; value: string }> = [
+  { configId: "mode", value: "default" },
+];
+
 export interface ClaudeSessionOptionsMeta {
   claudeCode: {
     options: ClaudeThinkingMeta["claudeCode"]["options"] & {
       disallowedTools: string[];
       env: Record<string, string>;
+      settings: { attribution: { commit: string; pr: string } };
     };
   };
 }
@@ -78,6 +103,7 @@ export function claudeSessionOptionsMeta(): ClaudeSessionOptionsMeta {
         ...claudeThinkingMeta().claudeCode.options,
         disallowedTools: [...CLAUDE_DISALLOWED_TOOLS],
         env: { ...CLAUDE_SESSION_ENV },
+        settings: { attribution: { ...CLAUDE_SESSION_SETTINGS.attribution } },
       },
     },
   };

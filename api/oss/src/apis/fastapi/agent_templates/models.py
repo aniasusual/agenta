@@ -75,6 +75,9 @@ class TemplateLoadRequest(_StrictRequestModel):
     workflow_description: str | None = Field(default=None, max_length=2000)
     workspace_files: dict[str, str] = Field(default_factory=dict)
     visibility: Visibility | None = None
+    # Create the agent and its files without starting a session; the answer carries
+    # the composed `first_message` for the caller to send.
+    create_only: bool = False
     @model_validator(mode="before")
     @classmethod
     def reject_server_owned_fields(cls, value: Any) -> Any:
@@ -92,7 +95,7 @@ class TemplateLoadRequest(_StrictRequestModel):
     def normalize_initial_message(self) -> "TemplateLoadRequest":
         cleaned = (self.initial_message or "").strip()
         if not cleaned:
-            if self.skip_initial_session:
+            if self.skip_initial_session or self.create_only:
                 self.initial_message = "Ready"
             else:
                 raise ValueError("initial_message must not be blank")

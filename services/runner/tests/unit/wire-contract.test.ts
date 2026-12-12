@@ -28,6 +28,7 @@ import {
   resolvePromptText,
   resolveRunSessionId,
 } from "../../src/protocol.ts";
+import { selectRunDrives } from "../../src/engines/sandbox_agent/run-drives.ts";
 
 // Mirror of KNOWN_REQUEST_KEYS in the Python test: the full set of top-level keys the wire
 // may emit. AgentRunRequest must declare every one.
@@ -59,7 +60,11 @@ const KNOWN_REQUEST_KEYS = [
   "sandboxPermission",
   "sandboxCredentials",
   "harnessFiles",
+  "drives",
+  "homeDrive",
+  "hasSessionDrive",
   "turnId",
+  "sessionTurnId",
   "detached",
   "projectId",
   "controlCommandId",
@@ -93,6 +98,44 @@ const GATEWAY_POLICY: NonNullable<AgentRunRequest["gatewayPolicy"]> = {
   },
 };
 
+// The account form: keyed `<integration>:<account>` with both fields, beside an entry without an
+// account that keeps the plain form. Typed, so a dropped `integration` or `account` on
+// `GatewayIntegrationPolicy` stops `tsc`.
+const MULTI_ACCOUNT_GATEWAY_POLICY: NonNullable<AgentRunRequest["gatewayPolicy"]> = {
+  integrations: {
+    "gmail:work": {
+      integration: "gmail",
+      account: "work",
+      provider: "composio",
+      connection: "gmail-main-7mx",
+      toolkitVersion: "20250901_00",
+      tools: {
+        FETCH_EMAILS: { permission: "allow", readOnly: true },
+        SEND_EMAIL: { permission: "ask", readOnly: false },
+      },
+    },
+    "gmail:personal": {
+      integration: "gmail",
+      account: "personal",
+      provider: "composio",
+      connection: "gmail-secondary-xyz",
+      toolkitVersion: "20250901_00",
+      tools: {
+        FETCH_EMAILS: { permission: "allow", readOnly: true },
+        SEND_EMAIL: { permission: "deny", readOnly: false },
+      },
+    },
+    slack: {
+      provider: "composio",
+      connection: "slack-main-q2c",
+      toolkitVersion: "20250827_00",
+      tools: {
+        SEND_MESSAGE: { permission: "ask", readOnly: false },
+      },
+    },
+  },
+};
+
 describe("wire contract: requests (vs Python golden)", () => {
   for (const name of [
     "run_request.pi_core.json",
@@ -100,6 +143,7 @@ describe("wire contract: requests (vs Python golden)", () => {
     "run_request.codex.json",
     "run_request.attachment.json",
     "run_request.gateway_connection.json",
+    "run_request.gateway_connection.multi_account.json",
     "run_request.subscription_connection.json",
   ]) {
     it(`${name}: every top-level key is known to AgentRunRequest`, () => {
@@ -112,6 +156,45 @@ describe("wire contract: requests (vs Python golden)", () => {
       }
     });
   }
+
+  it("pi_core request: carries the configured drives with access filled in, and the home", () => {
+    const req = loadGolden("run_request.pi_core.json") as AgentRunRequest;
+    assert.deepEqual(req.drives, [
+      { slug: "quote-agent-files", access: "read-write" },
+      { slug: "price-lists", access: "read" },
+      { slug: "team-notes", access: "read-write" },
+    ]);
+    assert.equal(req.homeDrive, "quote-agent-files");
+    assert.equal(req.hasSessionDrive, true);
+    assert.deepEqual(selectRunDrives(req), {
+      session: !!req.sessionId?.trim(),
+      legacyAgentDrive: false,
+      drives: [
+        { slug: "quote-agent-files", access: "read-write", isHome: true },
+        { slug: "price-lists", access: "read", isHome: false },
+        { slug: "team-notes", access: "read-write", isHome: false },
+      ],
+    });
+  });
+
+  it("codex request: an empty drive list, no home and no session drive", () => {
+    const req = loadGolden("run_request.codex.json") as AgentRunRequest;
+    assert.deepEqual(req.drives, []);
+    assert.equal(req.homeDrive, null);
+    assert.equal(req.hasSessionDrive, false);
+    assert.deepEqual(selectRunDrives(req), { session: false, legacyAgentDrive: false, drives: [] });
+  });
+
+  it("claude request: a legacy configuration sends no drives and no home", () => {
+    const req = loadGolden("run_request.claude.json") as AgentRunRequest;
+    assert.equal(req.drives, undefined);
+    assert.equal("homeDrive" in req, false);
+    assert.equal(req.hasSessionDrive, true);
+    assert.equal(
+      selectRunDrives(req).legacyAgentDrive,
+      !!req.runContext?.workflow?.artifact?.id?.trim(),
+    );
+  });
 
   it("attachment request: carries the resource handle and resolved modalities", () => {
     const req = loadGolden("run_request.attachment.json") as AgentRunRequest;
@@ -325,6 +408,29 @@ describe("wire contract: requests (vs Python golden)", () => {
       req.customTools!.map((tool) => tool.permission),
       ["allow", "allow"],
     );
+  });
+
+  it("multi-account gateway request: account entries arrive exactly as Python sent them", () => {
+    const req = loadGolden(
+      "run_request.gateway_connection.multi_account.json",
+    ) as AgentRunRequest;
+    assert.deepEqual(req.gatewayPolicy, MULTI_ACCOUNT_GATEWAY_POLICY);
+    // An entry without an account carries neither field, so its shape is the old one.
+    assert.equal("integration" in req.gatewayPolicy!.integrations.slack, false);
+    assert.equal("account" in req.gatewayPolicy!.integrations.slack, false);
+    // `run_tool` gains `account`; `search_tools` does not change.
+    const [search, run] = req.customTools!;
+    assert.deepEqual(Object.keys(search.inputSchema!.properties as object), [
+      "query",
+      "integration",
+    ]);
+    assert.deepEqual(Object.keys(run.inputSchema!.properties as object), [
+      "integration",
+      "account",
+      "tool",
+      "arguments",
+    ]);
+    assert.deepEqual(run.inputSchema!.required, ["integration", "tool", "arguments"]);
   });
 
   it("subscription connection request: the login arrives exactly as Python sent it", () => {

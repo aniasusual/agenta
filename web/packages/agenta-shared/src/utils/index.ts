@@ -112,7 +112,27 @@ export {createLogger} from "./createLogger"
 export type {LoggerOptions} from "./createLogger"
 
 // JSON parsing utilities
-export {safeJson5Parse, tryParsePartialJson} from "./jsonParsing"
+export {
+    parseStructuredJson,
+    safeJson5Parse,
+    stripJsonFence,
+    tryParsePartialJson,
+} from "./jsonParsing"
+
+// Value shapes of the evaluation views (one detection order for cells, fields and full views)
+export {
+    detectValueShape,
+    formatShapeNumber,
+    hasMarkdownSyntax,
+    lineCount,
+    readValueMessage,
+    TEXT_LONG_CHARS,
+    TEXT_LONG_LINES,
+    unwrapWrapperKey,
+} from "./valueShape"
+export type {DetectedValue, ValueMessage, ValueShape} from "./valueShape"
+export {compareWithExpected} from "./valueCompare"
+export type {CompareRow, CompareStatus, ExpectedComparison} from "./valueCompare"
 
 // JSON detection utilities
 export {
@@ -142,6 +162,7 @@ export {
     formatCompact,
     formatCompactNumber, // deprecated alias
     formatCurrency,
+    formatCurrencyPrecise,
     formatLatency,
     formatNumber, // deprecated alias
     formatPercent,
@@ -171,7 +192,13 @@ export {formatCount, pluralize} from "./pluralize"
 export {generateId} from "./generateId"
 
 // Data URI / Base64 / URL detection utilities
-export {dataUriToObjectUrl, isBase64, isUrl} from "./dataUri"
+export {
+    dataUriToObjectUrl,
+    extractDataUriMimeType,
+    isBase64,
+    isSafeAttachmentMimeType,
+    isUrl,
+} from "./dataUri"
 export {sanitizeDataWithBlobUrls, type FileAttachment} from "./attachments"
 export {downloadBlob, downloadCsv, downloadText} from "./download"
 
@@ -234,6 +261,7 @@ export {
     isGatewayToolSlug,
     parseGatewayToolSlug,
 } from "./toolSlug"
+export {skillDisplayName, stripStaticSkillPrefix} from "./skillDisplayName"
 
 // Agent tool-permission policy vocabulary.
 export {
@@ -334,3 +362,5 @@ export {
     normalizeTitlePart,
     truncateTitlePart,
 } from "./pageTitle"
+
+export {shortTestcaseId} from "./shortTestcaseId"

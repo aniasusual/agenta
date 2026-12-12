@@ -1,10 +1,15 @@
 import {useCallback, useState} from "react"
 import type {ReactNode} from "react"
 
-import {useMediaQuery} from "@agenta/ui/hooks"
-import {ListTable, type ListTableColumn, type ListTableView} from "@agenta/ui/list-table"
-
-import {sharingCopy} from "@/lib/sharingCopy"
+import {useT} from "@agenta/i18n"
+import agentsList from "@agenta/i18n/catalogs/agents.list"
+import {
+    LIST_COLUMN_WIDTH,
+    ListTable,
+    type ListTableColumn,
+    type ListTableView,
+    useListTableFits,
+} from "@agenta/ui/list-table"
 
 import {AgentCardBody} from "./AgentCardBody"
 import type {AgentListGroup, AgentListRow} from "./agentListView"
@@ -24,39 +29,35 @@ import type {AgentRowActions} from "./useAgentRowActions"
  * Every column reads from its own left edge, header and cells alike: nothing here is a number,
  * and a right-aligned word column has a ragged edge exactly where the eye starts.
  */
-const AGENT_COLUMN: ListTableColumn = {
-    key: "agent",
-    label: "Agent",
-    width: "minmax(160px,2fr)",
-}
-const OWNER_COLUMN: ListTableColumn = {
-    key: "owner",
-    label: sharingCopy.ownerColumn,
-    width: "minmax(96px,1fr)",
-}
-const lastActiveColumn = (width: string): ListTableColumn => ({
-    key: "lastActive",
-    label: "Last active",
-    width,
-})
-const ACTIONS_COLUMN: ListTableColumn = {
-    key: "actions",
-    label: "Actions",
-    srOnly: true,
-    width: "24px",
+type Translate = ReturnType<typeof useT<[typeof agentsList]>>
+
+const columnsFor = (narrow: boolean, t: Translate): ListTableColumn[] => {
+    const agent: ListTableColumn = {
+        key: "agent",
+        label: t("agents.list.columnAgent"),
+        width: LIST_COLUMN_WIDTH.primary,
+    }
+    const owner: ListTableColumn = {
+        key: "owner",
+        label: t("agents.list.columnOwner"),
+        width: LIST_COLUMN_WIDTH.secondary,
+    }
+    const lastActive: ListTableColumn = {
+        key: "lastActive",
+        label: t("agents.list.columnLastActive"),
+        width: narrow ? LIST_COLUMN_WIDTH.timeCompact : LIST_COLUMN_WIDTH.time,
+    }
+    const actions: ListTableColumn = {
+        key: "actions",
+        label: t("agents.list.columnActions"),
+        srOnly: true,
+        width: "24px",
+    }
+    return narrow ? [agent, lastActive, actions] : [agent, owner, lastActive, actions]
 }
 
-const WIDE_COLUMNS: ListTableColumn[] = [
-    AGENT_COLUMN,
-    OWNER_COLUMN,
-    lastActiveColumn("96px"),
-    ACTIONS_COLUMN,
-]
-const NARROW_COLUMNS: ListTableColumn[] = [AGENT_COLUMN, lastActiveColumn("76px"), ACTIONS_COLUMN]
-
-/** Tailwind's `sm`. Below it Created by goes; the minima then fit a 375px screen — 76px is
+/** Narrower than this, Created by goes; the minima then fit a 375px screen — 76px is
  * what the "Last active" header needs to stay on one line beside a "15d ago" cell. */
-const WIDE_QUERY = "(min-width: 640px)"
 const WIDE_MIN_WIDTH = 400
 const NARROW_MIN_WIDTH = 300
 
@@ -83,10 +84,11 @@ export const AgentListTable = ({
     actions: AgentRowActions
     empty: ReactNode
 }) => {
-    // Picks the COLUMN SET, not a `display` value: header and body read one array. Asked as
-    // "wide?" because the shared hook starts false before it reads the viewport, and a phone
-    // is the common case here — the wide-first paint was visible.
-    const narrow = !useMediaQuery(WIDE_QUERY)
+    // Picks the COLUMN SET, not a `display` value: header and body read one array. Measured on
+    // the table, not the window: an open right pane narrows it too.
+    const t = useT(agentsList)
+    const {ref: tableRef, fits} = useListTableFits(WIDE_MIN_WIDTH)
+    const narrow = !fits
 
     const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
     const toggleGroup = useCallback(
@@ -101,7 +103,8 @@ export const AgentListTable = ({
 
     return (
         <ListTable
-            columns={narrow ? NARROW_COLUMNS : WIDE_COLUMNS}
+            ref={tableRef}
+            columns={columnsFor(narrow, t)}
             minWidth={narrow ? NARROW_MIN_WIDTH : WIDE_MIN_WIDTH}
             view={view}
             // A card holds three lines of description; narrower than this they wrap to four

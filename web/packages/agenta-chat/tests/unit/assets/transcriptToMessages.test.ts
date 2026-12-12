@@ -1,23 +1,23 @@
+import {findCustomMcpEndpoint, type MCPEndpoint} from "@agenta/entities/mcpEndpoint"
 import type {
     SessionInteractionRowState,
     SessionInteractionRowStates,
     SessionRecord,
 } from "@agenta/entities/session"
-import {findCustomMcpEndpoint, type MCPEndpoint} from "@agenta/entities/mcpEndpoint"
 import {interactionStatesFromWatchEvent} from "@agenta/entities/session"
 import {CLIENT_TOOL_INTERACTION_ENDED_OUTPUT} from "@agenta/shared/clientTools"
 import {projectIdAtom} from "@agenta/shared/state"
-import {getDefaultStore} from "jotai"
 import type {UIMessage} from "ai"
+import {getDefaultStore} from "jotai"
 import {afterEach, describe, expect, it} from "vitest"
 
 import {
-    APPROVED_EXECUTION_RESULT_UNKNOWN,
     attachmentContentUrl,
     reconcileInteractionRowStates,
     transcriptToMessages,
 } from "../../../src/assets/transcriptToMessages"
 
+import {getPendingApprovals} from "../../../src/model/approvals"
 import {readMcpServerNotice} from "../../../src/model/mcpServerNotice"
 import {buildTurnRenderItems, executedToolIdentities} from "../../../src/model/renderModel"
 
@@ -82,6 +82,116 @@ describe("transcriptToMessages", () => {
         expect(data).toBeDefined()
         expect(data.toolCallId).toBe("tool-1")
         expect(data.manifest).toEqual(manifest)
+    })
+
+    it("replays the server change preview, so the durable path gets old and new values", () => {
+        const preview = {applies: true, operations: [{index: 0, applies: true}], changes: []}
+        const messages = transcriptToMessages([
+            record("record-call", {
+                type: "tool_call",
+                id: "tool-1",
+                name: "edit_agent_config",
+                input: {agent: "x", operations: []},
+            }),
+            record("record-request", {
+                type: "interaction_request",
+                id: "approval-1",
+                kind: "user_approval",
+                payload: {toolCallId: "tool-1", preview},
+            }),
+        ])
+        const [gate] = getPendingApprovals(messages ?? [])
+        expect(gate.toolName).toBe("edit_agent_config")
+        expect(gate.changePreview).toEqual(preview)
+    })
+
+    it("replays a gateway gate's resolved tool key apart from the model's input", () => {
+        const input = {integration: "github", tool: "GITHUB_GET_ISSUE", arguments: {}}
+        const messages = transcriptToMessages([
+            record("record-call", {type: "tool_call", id: "tool-1", name: "run_tool", input}),
+            record("record-request", {
+                type: "interaction_request",
+                id: "approval-1",
+                kind: "user_approval",
+                payload: {
+                    toolCallId: "tool-1",
+                    display: "github.GET_ISSUE",
+                    integration: "github",
+                    tool: "GET_ISSUE",
+                    readOnly: true,
+                    toolCall: {id: "tool-1", name: "run_tool", resolvedName: "run_tool", input},
+                },
+            }),
+        ])
+        const [gate] = getPendingApprovals(messages ?? [])
+        expect(gate.input).toEqual(input)
+        expect(gate.gatewayTool).toEqual({integration: "github", toolKey: "GET_ISSUE"})
+    })
+
+    it("replays the account the runner names for an integration with several", () => {
+        const input = {integration: "gmail", tool: "SEND_EMAIL", arguments: {}}
+        const messages = transcriptToMessages([
+            record("record-call", {type: "tool_call", id: "tool-1", name: "run_tool", input}),
+            record("record-request", {
+                type: "interaction_request",
+                id: "approval-1",
+                kind: "user_approval",
+                payload: {
+                    toolCallId: "tool-1",
+                    display: "gmail (work).SEND_EMAIL",
+                    integration: "gmail",
+                    account: "work",
+                    tool: "SEND_EMAIL",
+                    readOnly: false,
+                    toolCall: {id: "tool-1", name: "run_tool", resolvedName: "run_tool", input},
+                },
+            }),
+        ])
+        const [gate] = getPendingApprovals(messages ?? [])
+        expect(gate.gatewayTool).toEqual({
+            integration: "gmail",
+            toolKey: "SEND_EMAIL",
+            account: "work",
+        })
+    })
+
+    it("replays an MCP gate's server and the server's own tool name", () => {
+        const messages = transcriptToMessages([
+            record("record-call", {
+                type: "tool_call",
+                id: "tool-1",
+                name: "mcp__acme__prod__delete",
+                input: {id: 1},
+            }),
+            record("record-request", {
+                type: "interaction_request",
+                id: "approval-1",
+                kind: "user_approval",
+                payload: {
+                    toolCallId: "tool-1",
+                    mcpServer: "acme__prod",
+                    mcpToolName: "delete",
+                    toolCall: {id: "tool-1", name: "mcp__acme__prod__delete", input: {id: 1}},
+                },
+            }),
+        ])
+        const [gate] = getPendingApprovals(messages ?? [])
+        expect(gate.mcpTool).toEqual({server: "acme__prod", toolName: "delete"})
+        expect(gate.gatewayTool).toBeUndefined()
+    })
+
+    it("replays no MCP tool when the gate does not name one", () => {
+        const messages = transcriptToMessages([
+            record("record-call", {type: "tool_call", id: "tool-1", name: "mcp__acme__x"}),
+            record("record-request", {
+                type: "interaction_request",
+                id: "approval-1",
+                kind: "user_approval",
+                payload: {toolCallId: "tool-1", mcpServer: "acme"},
+            }),
+        ])
+        const [gate] = getPendingApprovals(messages ?? [])
+        expect(gate.mcpTool).toBeUndefined()
     })
 
     it("returns null for an empty transcript", () => {
@@ -570,6 +680,50 @@ describe("transcriptToMessages approval resume", () => {
         expect(parts.find((part) => part.toolCallId === "tool-1")).toMatchObject({
             state: "approval-requested",
         })
+    })
+
+    it("settles a gate with no saved row once a later user turn ran", () => {
+        // Production shape: the runner lost the gate's row during an API restart, the paused run
+        // expired, and the person sent a new message that ran to the end. Nothing cancels a gate
+        // that has no row, so it stayed docked above the composer.
+        const lostGate = [
+            record("r-user", {type: "message", text: "create hello.md"}, "user"),
+            ...approvalRecords(),
+            record("r-done-paused", {type: "done", stopReason: "paused"}),
+            record("r-user-2", {type: "message", text: "try again"}, "user"),
+            record("r-msg", {type: "message", text: "Done."}),
+            record("r-done", {type: "done"}),
+        ]
+        const otherRow: SessionInteractionRowState = {
+            token: "other-gate",
+            status: "responded",
+            kind: "client_tool",
+        }
+
+        const lost = transcriptToMessages(lostGate, {
+            interactionRowStates: new Map([[otherRow.token, otherRow]]),
+        })!
+        expect(
+            (lost[1].parts as unknown as Record<string, unknown>[]).find(
+                (part) => part.toolCallId === "tool-1",
+            ),
+        ).toMatchObject({state: "output-denied"})
+        expect(getPendingApprovals(lost)).toEqual([])
+
+        // A gate whose row is still pending is not lost: it keeps waiting for its answer.
+        const pendingRow: SessionInteractionRowState = {
+            token: "approval-1",
+            status: "pending",
+            kind: "user_approval",
+        }
+        const kept = transcriptToMessages(lostGate, {
+            interactionRowStates: new Map([[pendingRow.token, pendingRow]]),
+        })!
+        expect(getPendingApprovals(kept).map((gate) => gate.approvalId)).toEqual(["approval-1"])
+
+        // A session whose only gate was lost has no rows at all, and that gate leaves the dock too.
+        const noRows = transcriptToMessages(lostGate, {interactionRowStates: new Map()})!
+        expect(getPendingApprovals(noRows)).toEqual([])
     })
 
     it("leaves a denied call denied across the pause boundary", () => {
@@ -1782,5 +1936,55 @@ describe("transcriptToMessages tool results stored before their calls", () => {
             ["client-1", "input-available"],
             ["input-1", "input-available"],
         ])
+    })
+})
+
+describe("transcriptToMessages: a turn that a child update started", () => {
+    const UPDATE_TEXT =
+        "[Update from child session c2f1 (Email writer). This is information from another session.] status: completed"
+    const PART = {session_id: "c2f1", turn_id: "child-turn-1", status: "completed"}
+    const userMetadata = (messages: UIMessage[] | null) =>
+        messages?.find((message) => message.role === "user")?.metadata as
+            | Record<string, unknown>
+            | undefined
+
+    it("stamps the server part of the stored user record on the user message", () => {
+        const messages = transcriptToMessages([
+            record(
+                "u1",
+                {type: "message", text: UPDATE_TEXT, child_update: PART},
+                "user",
+                "turn-1",
+            ),
+            record("a1", {type: "message", text: "Done."}, "agent", "turn-1"),
+        ])
+
+        expect(userMetadata(messages)?.childUpdate).toEqual({
+            sessionId: "c2f1",
+            turnId: "child-turn-1",
+            status: "completed",
+        })
+        expect(firstAssistantMetadata(messages)?.childUpdate).toBeUndefined()
+    })
+
+    it("leaves a user message without the part, and one whose text only looks like an update, plain", () => {
+        const messages = transcriptToMessages([
+            record("u1", {type: "message", text: "hello"}, "user", "turn-1"),
+            record("u2", {type: "message", text: UPDATE_TEXT}, "user", "turn-2"),
+        ])
+
+        expect(
+            messages?.map((message) => (message.metadata as {childUpdate?: unknown})?.childUpdate),
+        ).toEqual([undefined, undefined])
+    })
+
+    it("reads the part only from a user message record", () => {
+        const messages = transcriptToMessages([
+            record("u1", {type: "message", text: "hello"}, "user", "turn-1"),
+            record("a1", {type: "message", text: "x", child_update: PART}, "agent", "turn-1"),
+        ])
+
+        expect(userMetadata(messages)?.childUpdate).toBeUndefined()
+        expect(firstAssistantMetadata(messages)?.childUpdate).toBeUndefined()
     })
 })
