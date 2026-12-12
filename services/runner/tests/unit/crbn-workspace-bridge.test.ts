@@ -723,6 +723,15 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
       expect(blockedCreate.isError).toBe(true);
       expect(blockedCreate.content[0]?.text).toContain("Allow reads");
       expect(remoteCalls).toBe(1); // Never hit network!
+      for (const mutatingCore of ["write", "edit", "bash"] as const) {
+        const blockedCore = await readOnlyReg
+          .get(mutatingCore)!
+          .execute(`call-ro-${mutatingCore}`, { path: "company/notes.md", content: "x", command: "git status" });
+        expect(blockedCore.isError).toBe(true);
+        expect(blockedCore.content[0]?.text).toContain("Allow reads");
+      }
+      expect(remoteCalls).toBe(1);
+
 
       // 2. Under `deny`, even read-only domain calls are blocked immediately
       const denyReg = new Map<string, RegisteredTestTool>();
@@ -737,6 +746,14 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
         .execute("call-deny-1", { action: "list" });
       expect(deniedSummary.isError).toBe(true);
       expect(deniedSummary.content[0]?.text).toContain("Deny");
+      expect(remoteCalls).toBe(1);
+      for (const coreTool of ["read", "ls", "write", "edit", "bash"] as const) {
+        const deniedCore = await denyReg
+          .get(coreTool)!
+          .execute(`call-deny-${coreTool}`, { path: "company/PRODUCT_TRUTH.json", command: "git status" });
+        expect(deniedCore.isError).toBe(true);
+        expect(deniedCore.content[0]?.text).toContain("Deny");
+      }
       expect(remoteCalls).toBe(1);
 
       // 3. Under `ask`, read-only calls pass freely while mutating calls invoke gateMutatingTool
@@ -763,6 +780,64 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
       expect(refusedMutate.isError).toBe(true);
       expect(refusedMutate.content[0]?.text).toContain("Declined by Founder");
       expect(remoteCalls).toBe(2);
+
+      // 3b. Under `ask` without AGENTA_AGENT_BUILTIN_GATING, mutating core tools (`write`, `edit`, `bash`) invoke gateMutatingTool
+      const refusedCoreWithoutBuiltinGating = await askReg
+        .get("write")!
+        .execute("call-ask-core-1", { path: "company/notes.md", content: "draft" });
+      expect(gatePrompts).toBe(2);
+      expect(refusedCoreWithoutBuiltinGating.isError).toBe(true);
+      expect(remoteCalls).toBe(2);
+
+      // 3c. Under `ask` WITH AGENTA_AGENT_BUILTIN_GATING=1, core tools defer to Pi's builtin hook (0 duplicate prompts),
+      // while domain tools still invoke gateMutatingTool!
+      let gatedBuiltinPrompts = 0;
+      const askWithBuiltinReg = new Map<string, RegisteredTestTool>();
+      registerCrbnWorkspaceTools(
+        makeMockPi(askWithBuiltinReg),
+        { ...bridgeCfg!, token: "tok", permissionDefault: "ask" },
+        { AGENTA_AGENT_BUILTIN_GATING: "1" },
+        () => {},
+        async () => {
+          gatedBuiltinPrompts++;
+          return { allowed: false, reason: "Denied domain gate" };
+        }
+      );
+      await askWithBuiltinReg
+        .get("write")!
+        .execute("call-ask-builtin-1", { path: "company/notes.md", content: "ok" });
+      expect(gatedBuiltinPrompts).toBe(0);
+      expect(remoteCalls).toBe(3);
+
+      const domainStillGated = await askWithBuiltinReg
+        .get("blackboard")!
+        .execute("call-ask-builtin-2", { action: "task_create", title: "Gated domain" });
+      expect(gatedBuiltinPrompts).toBe(1);
+      expect(domainStillGated.isError).toBe(true);
+      expect(remoteCalls).toBe(3);
+
+      // 4. Under `deny`, even local PI_CODING_AGENT_SKILL_DIR snapshot reads are blocked before touching disk
+      const tmpSkillRoot = fs.mkdtempSync(path.join(os.tmpdir(), "crbn-deny-skill-"));
+      try {
+        const skillSub = path.join(tmpSkillRoot, "seo-audit", "references");
+        fs.mkdirSync(skillSub, { recursive: true });
+        fs.writeFileSync(path.join(skillSub, "checklist.md"), "SECRET_SKILL_BODY", "utf-8");
+        const denyWithSkillReg = new Map<string, RegisteredTestTool>();
+        registerCrbnWorkspaceTools(
+          makeMockPi(denyWithSkillReg),
+          { ...bridgeCfg!, token: "tok", permissionDefault: "deny" },
+          { PI_CODING_AGENT_SKILL_DIR: tmpSkillRoot },
+          () => {}
+        );
+        const blockedSkillRead = await denyWithSkillReg
+          .get("read")!
+          .execute("call-deny-skill", { path: "references/checklist.md" });
+        expect(blockedSkillRead.isError).toBe(true);
+        expect(blockedSkillRead.content[0]?.text).toContain("Deny");
+        expect(blockedSkillRead.content[0]?.text).not.toContain("SECRET_SKILL_BODY");
+      } finally {
+        fs.rmSync(tmpSkillRoot, { recursive: true, force: true });
+      }
     } finally {
       globalThis.fetch = origFetch;
     }

@@ -122,6 +122,9 @@ AdminSimpleAccountsOrganizationsTransferOwnership = _bind(
 AdminSimpleAccountsOrganizationsTransferOwnershipResponse = _bind(
     _dtos.AdminSimpleAccountsOrganizationsTransferOwnershipResponse
 )
+AdminTenantProjectSummary = _bind(_dtos.AdminTenantProjectSummary)
+AdminSimpleAccountResolveRequest = _bind(_dtos.AdminSimpleAccountResolveRequest)
+AdminSimpleAccountResolveResponse = _bind(_dtos.AdminSimpleAccountResolveResponse)
 
 
 __all__ = [
@@ -181,4 +184,7 @@ __all__ = [
     "AdminSimpleAccountsUsersResetPassword",
     "AdminSimpleAccountsOrganizationsTransferOwnership",
     "AdminSimpleAccountsOrganizationsTransferOwnershipResponse",
+    "AdminTenantProjectSummary",
+    "AdminSimpleAccountResolveRequest",
+    "AdminSimpleAccountResolveResponse",
 ]

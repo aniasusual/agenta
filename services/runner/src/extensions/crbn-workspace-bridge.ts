@@ -11,17 +11,36 @@ export interface CrbnAgentIdentity {
   workflowId?: string;
   name?: string;
   tools?: string[];
+  sig?: string;
+}
+
+export interface DynamicWorkspaceToolReadOnlyRule {
+  field: string;
+  values: readonly string[];
+  defaultValue?: string;
+}
+
+export interface WorkspaceToolSpec {
+  name: string;
+  description: string;
+  snippet: string;
+  guidelines: readonly string[];
+  parameters: Record<string, unknown>;
+  asyncJob?: boolean;
+  readOnly?: DynamicWorkspaceToolReadOnlyRule;
 }
 
 export interface CrbnWorkspaceBridgeConfig {
   url: string;
   project: string;
   agentId: string;
+  agentSig?: string;
   token?: string;
   tokenEnv?: string;
   jobPollWaitMs?: number;
   allowedTools?: string[];
   permissionDefault?: string;
+  domainToolSpecs?: WorkspaceToolSpec[];
 }
 
 const IDENTITY_COMMENT_RE = /<!--\s*CRBN_AGENT_IDENTITY:\s*(\{[\s\S]*?\})\s*-->/;
@@ -47,12 +66,17 @@ export function parseCrbnAgentIdentity(agentsMd?: string): CrbnAgentIdentity | u
           .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
           .map((x) => x.trim())
       : undefined;
+    const sig =
+      typeof parsed.sig === "string" && parsed.sig.trim().length > 0
+        ? parsed.sig.trim()
+        : undefined;
     return {
       project: typeof parsed.project === "string" ? parsed.project.trim() : undefined,
       role: typeof parsed.role === "string" ? parsed.role.trim() : undefined,
       workflowId: typeof parsed.workflowId === "string" ? parsed.workflowId.trim() : undefined,
       name: typeof parsed.name === "string" ? parsed.name.trim() : undefined,
       ...(rawTools ? { tools: rawTools } : {}),
+      ...(sig ? { sig } : {}),
     };
   } catch {
     return undefined;
@@ -76,6 +100,52 @@ function isCrbnGatewayEndpointUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+function parseDynamicDomainToolSpecs(raw: unknown): WorkspaceToolSpec[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: WorkspaceToolSpec[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name.trim() : "";
+    const description = typeof rec.description === "string" ? rec.description.trim() : "";
+    if (!name || !description || seen.has(name)) continue;
+    if (!rec.parameters || typeof rec.parameters !== "object" || Array.isArray(rec.parameters)) {
+      continue;
+    }
+    seen.add(name);
+    const snippet = typeof rec.snippet === "string" && rec.snippet.trim() ? rec.snippet.trim() : description;
+    const guidelines = Array.isArray(rec.guidelines)
+      ? rec.guidelines.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
+      : [];
+    let readOnly: DynamicWorkspaceToolReadOnlyRule | undefined;
+    if (rec.readOnly && typeof rec.readOnly === "object" && !Array.isArray(rec.readOnly)) {
+      const ro = rec.readOnly as Record<string, unknown>;
+      const field = typeof ro.field === "string" ? ro.field.trim() : "";
+      const values = Array.isArray(ro.values)
+        ? ro.values.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        : [];
+      if (field && values.length > 0) {
+        readOnly = {
+          field,
+          values,
+          ...(typeof ro.defaultValue === "string" ? { defaultValue: ro.defaultValue } : {}),
+        };
+      }
+    }
+    out.push({
+      name,
+      description,
+      snippet,
+      guidelines,
+      parameters: rec.parameters as Record<string, unknown>,
+      ...(typeof rec.asyncJob === "boolean" ? { asyncJob: rec.asyncJob } : {}),
+      ...(readOnly ? { readOnly } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export function resolveCrbnWorkspaceBridgeFromRequest(
@@ -121,13 +191,20 @@ export function resolveCrbnWorkspaceBridgeFromRequest(
           .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
           .map((x) => x.trim())
       : identity?.tools;
+    const explicitSig =
+      (typeof parsed?.agentSig === "string" && parsed.agentSig.trim()) ||
+      identity?.sig ||
+      undefined;
+    const dynamicSpecs = parseDynamicDomainToolSpecs(parsed?.domainToolSpecs);
     return {
       url: toWorkspaceToolEndpoint(url),
       project,
       agentId,
+      ...(explicitSig ? { agentSig: explicitSig } : {}),
       token,
       ...(explicitTools ? { allowedTools: explicitTools } : {}),
       ...(rawPermDefault ? { permissionDefault: rawPermDefault } : {}),
+      ...(dynamicSpecs ? { domainToolSpecs: dynamicSpecs } : {}),
     };
   }
 
@@ -141,6 +218,7 @@ export function resolveCrbnWorkspaceBridgeFromRequest(
       url: toWorkspaceToolEndpoint(operatorUrl),
       project: identity.project,
       agentId: identity.role || "ops",
+      ...(identity.sig ? { agentSig: identity.sig } : {}),
       token: operatorToken,
       ...(identity.tools ? { allowedTools: identity.tools } : {}),
       ...(rawPermDefault ? { permissionDefault: rawPermDefault } : {}),
@@ -164,6 +242,7 @@ export function resolveCrbnWorkspaceBridgeFromRequest(
     url: toWorkspaceToolEndpoint(modelBaseUrl),
     project: identity.project,
     agentId: identity.role || "ops",
+    ...(identity.sig ? { agentSig: identity.sig } : {}),
     tokenEnv: "OPENAI_API_KEY",
     ...(identity.tools ? { allowedTools: identity.tools } : {}),
     ...(rawPermDefault ? { permissionDefault: rawPermDefault } : {}),
@@ -254,10 +333,16 @@ export function decodeCrbnWorkspaceBridgeConfig(
       typeof parsed.permissionDefault === "string" && parsed.permissionDefault.trim()
         ? parsed.permissionDefault.trim().toLowerCase()
         : undefined;
+    const agentSig =
+      typeof parsed.agentSig === "string" && parsed.agentSig.trim()
+        ? parsed.agentSig.trim()
+        : undefined;
+    const dynamicSpecs = parseDynamicDomainToolSpecs(parsed.domainToolSpecs);
     return {
       url,
       project,
       agentId: agentId || "ops",
+      ...(agentSig ? { agentSig: agentSig } : {}),
       ...(token ? { token } : {}),
       ...(tokenEnv ? { tokenEnv } : {}),
       ...(typeof parsed.jobPollWaitMs === "number" && parsed.jobPollWaitMs > 0
@@ -265,19 +350,13 @@ export function decodeCrbnWorkspaceBridgeConfig(
         : {}),
       ...(allowedTools ? { allowedTools } : {}),
       ...(permissionDefault ? { permissionDefault } : {}),
+      ...(dynamicSpecs ? { domainToolSpecs: dynamicSpecs } : {}),
     };
   } catch {
     return undefined;
   }
 }
 
-interface WorkspaceToolSpec {
-  name: string;
-  description: string;
-  snippet: string;
-  guidelines: string[];
-  parameters: Record<string, unknown>;
-}
 
 const WORKSPACE_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
   {
@@ -757,11 +836,28 @@ const READ_ONLY_RESEARCH_SOURCES_BRIDGE: Record<string, true> = {
   serp: true,
 };
 
-export function isReadOnlyCrbnDomainToolCall(toolName: string, rawParams: unknown): boolean {
+export function isReadOnlyCrbnDomainToolCall(
+  toolName: string,
+  rawParams: unknown,
+  dynamicSpec?: WorkspaceToolSpec
+): boolean {
   const input =
     rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
       ? (rawParams as Record<string, unknown>)
       : {};
+  if (dynamicSpec?.readOnly) {
+    const rawVal = input[dynamicSpec.readOnly.field];
+    const candidate =
+      typeof rawVal === "string" && rawVal.trim()
+        ? rawVal.trim().toLowerCase()
+        : (dynamicSpec.readOnly.defaultValue || "").trim().toLowerCase();
+    if (!candidate) return false;
+    const normalized = candidate.replace(/-/g, "_");
+    return dynamicSpec.readOnly.values.some((v) => {
+      const cleanV = v.trim().toLowerCase();
+      return cleanV === candidate || cleanV.replace(/-/g, "_") === normalized;
+    });
+  }
   switch (toolName) {
     case "blackboard": {
       const rawAction = typeof input.action === "string" ? input.action : "briefing";
@@ -799,14 +895,6 @@ function resolveCanonicalBridgeRole(rawRole?: string): string {
   for (const cand of candidates) {
     if (Object.hasOwn(ROLE_ALIASES_MAP, cand)) return ROLE_ALIASES_MAP[cand]!;
     if (Object.hasOwn(ROLE_ALLOWED_DOMAIN_TOOL_NAMES, cand)) return cand;
-    if (
-      cand === "founder" ||
-      cand === "human" ||
-      cand === "admin" ||
-      cand === "engineering"
-    ) {
-      return cand;
-    }
   }
   return clean;
 }
@@ -816,31 +904,30 @@ function resolveCanonicalBridgeRole(rawRole?: string): string {
  */
 export function getWorkspaceToolSpecsForRole(
   agentRole?: string,
-  allowedToolsOverride?: readonly string[]
+  allowedToolsOverride?: readonly string[],
+  dynamicDomainSpecs?: readonly WorkspaceToolSpec[]
 ): readonly WorkspaceToolSpec[] {
   const canonical = resolveCanonicalBridgeRole(agentRole);
-  if (
-    canonical === "founder" ||
-    canonical === "human" ||
-    canonical === "admin" ||
-    canonical === "engineering"
-  ) {
-    return [...WORKSPACE_TOOL_SPECS, ...DOMAIN_TOOL_SPECS];
-  }
+  const catalogSpecs =
+    Array.isArray(dynamicDomainSpecs) && dynamicDomainSpecs.length > 0
+      ? dynamicDomainSpecs
+      : DOMAIN_TOOL_SPECS;
+  const catalogNameSet = new Set(catalogSpecs.map((s) => s.name));
+  // Remote company runners never inherit local-only founder/engineering privileges
   if (Array.isArray(allowedToolsOverride)) {
     const explicitSet = new Set<string>(["blackboard"]);
     for (const raw of allowedToolsOverride) {
-      if (typeof raw === "string" && DOMAIN_TOOL_NAME_SET.has(raw.trim())) {
+      if (typeof raw === "string" && catalogNameSet.has(raw.trim())) {
         explicitSet.add(raw.trim());
       }
     }
-    const scopedSpecs = DOMAIN_TOOL_SPECS.filter((spec) => explicitSet.has(spec.name));
+    const scopedSpecs = catalogSpecs.filter((spec) => explicitSet.has(spec.name));
     return [...WORKSPACE_TOOL_SPECS, ...scopedSpecs];
   }
   const allowedNames = Object.hasOwn(ROLE_ALLOWED_DOMAIN_TOOL_NAMES, canonical)
     ? ROLE_ALLOWED_DOMAIN_TOOL_NAMES[canonical]!
     : ["blackboard"];
-  const scopedDomainSpecs = DOMAIN_TOOL_SPECS.filter((spec) =>
+  const scopedDomainSpecs = catalogSpecs.filter((spec) =>
     allowedNames.includes(spec.name)
   );
   return [...WORKSPACE_TOOL_SPECS, ...scopedDomainSpecs];
@@ -1144,9 +1231,14 @@ export function registerCrbnWorkspaceTools(
   log: (msg: string) => void,
   gateMutatingTool?: CrbnMutatingToolGate
 ): void {
-  const specs = getWorkspaceToolSpecsForRole(config.agentId, config.allowedTools);
+  const coreToolNames = new Set(WORKSPACE_TOOL_SPECS.map((s) => s.name));
+  const specs = getWorkspaceToolSpecsForRole(
+    config.agentId,
+    config.allowedTools,
+    config.domainToolSpecs
+  );
   for (const spec of specs) {
-    const isDomainTool = DOMAIN_TOOL_NAME_SET.has(spec.name);
+    const isDomainTool = !coreToolNames.has(spec.name);
     pi.registerTool({
       name: spec.name,
       label: spec.name,
@@ -1161,55 +1253,64 @@ export function registerCrbnWorkspaceTools(
         _onUpdate?: unknown,
         ctx?: unknown
       ) {
-        if (isDomainTool) {
-          const perm = config.permissionDefault;
-          if (perm === "deny") {
+        const perm = config.permissionDefault;
+        const isMutatingCoreTool =
+          !isDomainTool &&
+          (spec.name === "write" || spec.name === "edit" || spec.name === "bash");
+        const isMutatingCall = isDomainTool
+          ? !isReadOnlyCrbnDomainToolCall(spec.name, params, spec)
+          : isMutatingCoreTool;
+
+        if (perm === "deny") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Permission denied: agent permissions policy is set to 'Deny'; '${spec.name}' is blocked.`,
+              },
+            ],
+            details: { toolName: spec.name, blockedByPolicy: "deny" },
+            isError: true,
+          };
+        }
+        if (perm === "allow_reads" && isMutatingCall) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Permission denied: agent permissions policy is set to 'Allow reads' (read-only); mutating action on '${spec.name}' is blocked.`,
+              },
+            ],
+            details: { toolName: spec.name, blockedByPolicy: "allow_reads" },
+            isError: true,
+          };
+        }
+        const builtinGatingActive =
+          env.AGENTA_AGENT_BUILTIN_GATING === "1" ||
+          env.AGENTA_AGENT_BUILTIN_GATING?.toLowerCase() === "true";
+        if (
+          perm === "ask" &&
+          gateMutatingTool &&
+          isMutatingCall &&
+          (isDomainTool || !builtinGatingActive)
+        ) {
+          const gateRes = await gateMutatingTool({
+            ctx,
+            toolName: spec.name,
+            toolCallId,
+            input: params,
+          });
+          if (!gateRes.allowed) {
             return {
               content: [
                 {
                   type: "text",
-                  text: `Permission denied: agent permissions policy is set to 'Deny'; '${spec.name}' is blocked.`,
+                  text: gateRes.reason || `Tool '${spec.name}' was refused at the approval gate.`,
                 },
               ],
-              details: { toolName: spec.name, blockedByPolicy: "deny" },
+              details: { toolName: spec.name, blockedByPolicy: "ask" },
               isError: true,
             };
-          }
-          if (perm === "allow_reads" && !isReadOnlyCrbnDomainToolCall(spec.name, params)) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Permission denied: agent permissions policy is set to 'Allow reads' (read-only); mutating action on '${spec.name}' is blocked.`,
-                },
-              ],
-              details: { toolName: spec.name, blockedByPolicy: "allow_reads" },
-              isError: true,
-            };
-          }
-          if (
-            perm === "ask" &&
-            gateMutatingTool &&
-            !isReadOnlyCrbnDomainToolCall(spec.name, params)
-          ) {
-            const gateRes = await gateMutatingTool({
-              ctx,
-              toolName: spec.name,
-              toolCallId,
-              input: params,
-            });
-            if (!gateRes.allowed) {
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: gateRes.reason || `Tool '${spec.name}' was refused at the approval gate.`,
-                  },
-                ],
-                details: { toolName: spec.name, blockedByPolicy: "ask" },
-                isError: true,
-              };
-            }
           }
         }
 
@@ -1228,7 +1329,7 @@ export function registerCrbnWorkspaceTools(
           throw new Error("CRBN workspace bridge authentication token is missing.");
         }
 
-        const supportsAsyncJob = Object.hasOwn(ASYNC_JOB_TOOLS, spec.name);
+        const supportsAsyncJob = spec.asyncJob ?? Object.hasOwn(ASYNC_JOB_TOOLS, spec.name);
         const pollWaitMs = config.jobPollWaitMs ?? DEFAULT_JOB_POLL_WAIT_MS;
 
         type BridgeEnvelope = {
@@ -1322,10 +1423,12 @@ export function registerCrbnWorkspaceTools(
                 Authorization: `Bearer ${bearerToken}`,
                 "x-crbn-project": config.project,
                 "x-crbn-agent": config.agentId,
+                ...(config.agentSig ? { "x-crbn-agent-sig": config.agentSig } : {}),
               },
               body: JSON.stringify({
                 project: config.project,
                 agentId: config.agentId,
+                ...(config.agentSig ? { agentSig: config.agentSig } : {}),
                 tool: "__job_cancel",
                 input: {
                   ...(ref.jobId ? { jobId: ref.jobId } : {}),
@@ -1365,6 +1468,7 @@ export function registerCrbnWorkspaceTools(
             {
               project: config.project,
               agentId: config.agentId,
+              ...(config.agentSig ? { agentSig: config.agentSig } : {}),
               tool: spec.name,
               input: rawInputObj,
               ...(supportsAsyncJob
@@ -1411,6 +1515,7 @@ export function registerCrbnWorkspaceTools(
               {
                 project: config.project,
                 agentId: config.agentId,
+                ...(config.agentSig ? { agentSig: config.agentSig } : {}),
                 tool: "__job_poll",
                 input: { jobId: activeJobId, waitMs: pollWaitMs },
               },

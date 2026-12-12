@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-
 from oss.src.apis.fastapi.tools.router import ToolsRouter
 from oss.src.core.gateway.connections.utils import make_oauth_state
 from oss.src.core.tools.dtos import ToolCatalogIntegration, ToolProviderKind
@@ -83,5 +82,11 @@ async def test_oauth_callback_reuses_cached_integration_across_calls(monkeypatch
 
     assert first.status_code == 200
     assert second.status_code == 200
-    # Only the first callback re-fetches Composio; the second is served from cache.
     assert fetch_calls["count"] == 1
+    body_html = first.body.decode("utf-8")
+    assert (
+        "<strong>80degrees</strong> successfully connected to <strong>Github</strong>"
+        in body_html
+    )
+    assert "Agenta successfully connected" not in body_html
+    assert "Return to 80degrees" in body_html

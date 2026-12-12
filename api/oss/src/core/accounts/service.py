@@ -49,6 +49,7 @@ from oss.src.services.db_manager import (
     admin_delete_user_memberships as _ee_delete_user_memberships,
     admin_get_member_org_ids as _ee_get_member_org_ids,
     count_organization_members as _ee_count_organization_members,
+    admin_resolve_tenant_context as _db_resolve_tenant_context,
 )
 from oss.src.core.environments.defaults import (
     create_default_environments as _create_default_environments,
@@ -146,6 +147,9 @@ from oss.src.core.accounts.dtos import (
     AdminSimpleAccountsUsersResetPassword,
     AdminSimpleAccountsOrganizationsTransferOwnership,
     AdminSimpleAccountsOrganizationsTransferOwnershipResponse,
+    AdminSimpleAccountResolveRequest,
+    AdminSimpleAccountResolveResponse,
+    AdminTenantProjectSummary,
     AdminStructuredError,
     AdminUserCreate,
     AdminUserIdentityRead,
@@ -1226,6 +1230,57 @@ class PlatformAdminAccountsService:
                 result.errors.extend(sub.errors)
 
         return result
+
+    async def resolve_simple_account(
+        self,
+        *,
+        dto: AdminSimpleAccountResolveRequest,
+    ) -> AdminSimpleAccountResolveResponse:
+        resolved = await _db_resolve_tenant_context(
+            user_id=dto.user_id,
+            uid=dto.uid,
+            email=dto.email,
+            project_id=dto.project_id,
+            fallback_local_owner=dto.fallback_local_owner,
+        )
+        if resolved is None:
+            bootstrap_email = (dto.email or "").strip().lower()
+            if not bootstrap_email and dto.fallback_local_owner:
+                bootstrap_email = "founder@80degrees.local"
+            if not bootstrap_email:
+                raise AdminUserNotFoundError(dto.user_id or dto.uid or "unknown")
+            await self.create_simple_accounts(
+                dto=AdminSimpleAccountsCreate(
+                    accounts={
+                        "user": AdminSimpleAccountCreate(
+                            user=AdminUserCreate(
+                                email=bootstrap_email,
+                                name=dto.name,
+                            ),
+                            options=AdminAccountCreateOptions(
+                                create_api_keys=True,
+                                return_api_keys=False,
+                                seed_defaults=False,
+                            ),
+                        )
+                    }
+                )
+            )
+            resolved = await _db_resolve_tenant_context(
+                email=bootstrap_email,
+                fallback_local_owner=dto.fallback_local_owner,
+            )
+        if resolved is None:
+            raise AdminUserNotFoundError(dto.email or dto.user_id or "unknown")
+        return AdminSimpleAccountResolveResponse(
+            user_id=resolved["user_id"],
+            email=resolved.get("email"),
+            organization_id=resolved["organization_id"],
+            organization_name=resolved["organization_name"],
+            projects=[
+                AdminTenantProjectSummary(**p) for p in resolved.get("projects", [])
+            ],
+        )
 
     async def _create_one_simple_account(
         self,

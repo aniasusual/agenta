@@ -54,6 +54,8 @@ from oss.src.apis.fastapi.accounts.models import (
     AdminSimpleAccountsUsersResetPassword,
     AdminSimpleAccountsWorkspacesCreate,
     AdminSimpleAccountsWorkspacesMembershipsCreate,
+    AdminSimpleAccountResolveRequest,
+    AdminSimpleAccountResolveResponse,
 )
 
 
@@ -140,6 +142,16 @@ class PlatformAdminAccountsRouter:
             methods=["DELETE"],
             status_code=status.HTTP_204_NO_CONTENT,
             summary="Delete simple accounts",
+        )
+
+        self.router.add_api_route(
+            "/simple/accounts/resolve/",
+            self.resolve_simple_account,
+            methods=["POST"],
+            status_code=status.HTTP_200_OK,
+            response_model=AdminSimpleAccountResolveResponse,
+            response_model_exclude_none=True,
+            summary="Resolve or bootstrap simple tenant account",
         )
 
         # ------------------------------------------------------------------
@@ -434,6 +446,19 @@ class PlatformAdminAccountsRouter:
     ) -> None:
         try:
             await self.accounts_service.delete_simple_accounts(dto=payload.to_dto())
+        except AdminError as exc:
+            _handle_admin_error(exc)
+
+    @intercept_exceptions()
+    async def resolve_simple_account(
+        self,
+        payload: AdminSimpleAccountResolveRequest,
+    ) -> AdminSimpleAccountResolveResponse:
+        try:
+            result = await self.accounts_service.resolve_simple_account(
+                dto=payload.to_dto()
+            )
+            return AdminSimpleAccountResolveResponse.from_dto(result)
         except AdminError as exc:
             _handle_admin_error(exc)
 

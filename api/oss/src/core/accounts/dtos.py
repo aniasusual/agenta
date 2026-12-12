@@ -568,3 +568,28 @@ class AdminSimpleAccountsOrganizationsTransferOwnershipResponse(BaseModel):
 
     transferred: List[str] = []
     errors: Optional[List[AdminStructuredError]] = None
+
+
+class AdminTenantProjectSummary(BaseModel):
+    project_id: str
+    project_name: str
+    organization_id: str
+    organization_name: str
+    is_default_project: bool = False
+
+
+class AdminSimpleAccountResolveRequest(BaseModel):
+    email: Optional[str] = None
+    name: Optional[str] = None
+    user_id: Optional[str] = None
+    uid: Optional[str] = None
+    project_id: Optional[str] = None
+    fallback_local_owner: bool = False
+
+
+class AdminSimpleAccountResolveResponse(BaseModel):
+    user_id: str
+    email: Optional[str] = None
+    organization_id: str
+    organization_name: str
+    projects: List[AdminTenantProjectSummary] = []

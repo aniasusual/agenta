@@ -17,6 +17,7 @@ from sqlalchemy.exc import NoResultFound, MultipleResultsFound
 from oss.src.utils.logging import get_module_logger
 from oss.src.utils.env import env
 from oss.src.dbs.postgres.shared.engine import (
+    get_analytics_engine,
     get_transactions_engine,
 )
 from oss.src.utils.helpers import get_slug_from_name_and_id
@@ -871,6 +872,44 @@ async def get_default_project_id_from_workspace(
     return str(ref.project_id)
 
 
+_ANALYTICS_PROJECT_TABLES = (
+    "spans",
+    "events",
+    "records",
+    "session_sequence_cursors",
+)
+
+
+async def _purge_project_turns_in_tx(
+    session: AsyncSession,
+    proj_id: uuid.UUID,
+) -> None:
+    # session_turns -> session_streams uses NO ACTION, which otherwise blocks project cascade delete.
+    await session.execute(
+        text("DELETE FROM session_turns WHERE project_id = :pid"),
+        {"pid": proj_id},
+    )
+
+
+async def _purge_project_analytics(proj_ids: List[uuid.UUID]) -> None:
+    if not proj_ids:
+        return
+    try:
+        analytics_engine = get_analytics_engine()
+        async with analytics_engine.session() as a_session:
+            for tbl in _ANALYTICS_PROJECT_TABLES:
+                try:
+                    await a_session.execute(
+                        text(f"DELETE FROM {tbl} WHERE project_id = ANY(:pids)"),
+                        {"pids": proj_ids},
+                    )
+                except Exception:
+                    pass
+            await a_session.commit()
+    except Exception:
+        log.warning("[scopes] best-effort analytics purge skipped", exc_info=True)
+
+
 async def delete_project(project_id: str) -> None:
     """
     Delete a project if it is not the default one.
@@ -889,6 +928,8 @@ async def delete_project(project_id: str) -> None:
         if project.is_default:
             raise ValueError("Default project cannot be deleted")
 
+        proj_uid = uuid.UUID(project_id)
+        await _purge_project_turns_in_tx(session, proj_uid)
         # this should cascade delete all related entities
         await session.delete(project)
         await session.commit()
@@ -898,6 +939,8 @@ async def delete_project(project_id: str) -> None:
             organization_id=str(project.organization_id),
             project_id=project_id,
         )
+
+    await _purge_project_analytics([proj_uid])
 
 
 # Every default-project writer (and revision oss000000053) takes this lock as the first
@@ -1361,6 +1404,123 @@ async def admin_get_or_create_user(
         return user_db
 
 
+async def admin_resolve_tenant_context(
+    *,
+    user_id: Optional[str] = None,
+    uid: Optional[str] = None,
+    email: Optional[str] = None,
+    project_id: Optional[str] = None,
+    fallback_local_owner: bool = False,
+) -> Optional[Dict[str, Any]]:
+    engine = get_transactions_engine()
+    async with engine.session() as session:
+        user_db: Optional[UserDB] = None
+
+        if user_id:
+            try:
+                user_db = await session.get(UserDB, uuid.UUID(user_id))
+            except ValueError:
+                user_db = None
+
+        if user_db is None and uid:
+            res = await session.execute(
+                select(UserDB).where(UserDB.uid == uid).limit(1)
+            )
+            user_db = res.scalars().first()
+
+        if user_db is None and email:
+            clean_email = email.strip().lower()
+            if clean_email:
+                res = await session.execute(
+                    select(UserDB)
+                    .where(func.lower(UserDB.email) == clean_email)
+                    .limit(1)
+                )
+                user_db = res.scalars().first()
+
+        if user_db is None and project_id:
+            try:
+                proj_uid = uuid.UUID(project_id)
+                proj_db = await session.get(ProjectDB, proj_uid)
+                if proj_db is not None and proj_db.organization_id is not None:
+                    org_db = await session.get(OrganizationDB, proj_db.organization_id)
+                    if org_db is not None and org_db.owner_id is not None:
+                        user_db = await session.get(UserDB, org_db.owner_id)
+            except ValueError:
+                pass
+
+        if user_db is None and fallback_local_owner and not email:
+            res = await session.execute(
+                select(UserDB)
+                .join(OrganizationDB, OrganizationDB.owner_id == UserDB.id)
+                .order_by(OrganizationDB.created_at.asc())
+                .limit(1)
+            )
+            user_db = res.scalars().first()
+
+        if user_db is None:
+            return None
+
+        mem_res = await session.execute(
+            select(OrganizationDB)
+            .join(
+                OrganizationMemberDB,
+                OrganizationMemberDB.organization_id == OrganizationDB.id,
+            )
+            .where(OrganizationMemberDB.user_id == user_db.id)
+            .order_by(OrganizationMemberDB.created_at.asc())
+        )
+        orgs: List[OrganizationDB] = list(mem_res.scalars().all())
+        owned_res = await session.execute(
+            select(OrganizationDB)
+            .where(OrganizationDB.owner_id == user_db.id)
+            .order_by(OrganizationDB.created_at.asc())
+        )
+        seen_org_ids = {o.id for o in orgs}
+        for owned_org in owned_res.scalars().all():
+            if owned_org.id not in seen_org_ids:
+                orgs.append(owned_org)
+                seen_org_ids.add(owned_org.id)
+
+        if not orgs:
+            return None
+
+        primary_org = orgs[0]
+        proj_res = await session.execute(
+            select(ProjectDB)
+            .where(ProjectDB.organization_id.in_([o.id for o in orgs]))
+            .order_by(ProjectDB.created_at.asc())
+        )
+        all_projects: List[ProjectDB] = list(proj_res.scalars().all())
+
+        primary_projects = [
+            p for p in all_projects if p.organization_id == primary_org.id
+        ]
+        if primary_projects and not any(bool(p.is_default) for p in primary_projects):
+            primary_projects[0].is_default = True
+            await session.commit()
+
+        org_name_by_id = {o.id: (o.name or "Workspace") for o in orgs}
+        return {
+            "user_id": str(user_db.id),
+            "email": user_db.email,
+            "organization_id": str(primary_org.id),
+            "organization_name": primary_org.name or "Workspace",
+            "projects": [
+                {
+                    "project_id": str(p.id),
+                    "project_name": p.project_name or "Default",
+                    "organization_id": str(p.organization_id),
+                    "organization_name": org_name_by_id.get(
+                        p.organization_id, "Workspace"
+                    ),
+                    "is_default_project": bool(p.is_default),
+                }
+                for p in all_projects
+            ],
+        }
+
+
 async def admin_create_organization(
     name: str,
     slug: Optional[str],
@@ -1455,8 +1615,11 @@ async def admin_delete_project(proj_id: uuid.UUID) -> None:
     engine = get_transactions_engine()
 
     async with engine.session() as session:
+        await _purge_project_turns_in_tx(session, proj_id)
         await session.execute(delete(ProjectDB).where(ProjectDB.id == proj_id))
         await session.commit()
+
+    await _purge_project_analytics([proj_id])
 
 
 async def admin_delete_api_key(key_id: uuid.UUID) -> None:
@@ -1504,6 +1667,7 @@ async def admin_delete_accounts_batch(
 
     async with engine.session() as session:
         for proj_id in project_ids:
+            await _purge_project_turns_in_tx(session, proj_id)
             await session.execute(delete(ProjectDB).where(ProjectDB.id == proj_id))
         for org_id in org_ids:
             await session.execute(
@@ -1513,6 +1677,8 @@ async def admin_delete_accounts_batch(
         for uid in user_ids:
             await session.execute(delete(UserDB).where(UserDB.id == uid))
         await session.commit()
+
+    await _purge_project_analytics(project_ids)
 
 
 async def admin_delete_user_with_cascade(user_id: uuid.UUID) -> List[uuid.UUID]:

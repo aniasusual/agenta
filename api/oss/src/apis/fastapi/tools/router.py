@@ -7,14 +7,15 @@ from datetime import UTC, datetime
 from functools import wraps
 from inspect import isawaitable
 from typing import Any, Literal
-from urllib.parse import urlsplit
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from sqlalchemy import text as sa_text
+from oss.src.dbs.postgres.shared.engine import get_transactions_engine
 from oss.src.apis.fastapi.shared.exceptions import FORBIDDEN_EXCEPTION
 from oss.src.apis.fastapi.shared.personal import require_person, signed_in_person
 from oss.src.apis.fastapi.sharing.utils import (
@@ -431,6 +432,8 @@ class ToolsRouter:
             0.005, float(workflow_heartbeat_interval_s)
         )
         self._workflow_flights: dict[tuple[str, str, str], _WorkflowToolFlight] = {}
+        self._parent_run_sessions: dict[str, str] = {}
+        self._child_session_locks: dict[str, asyncio.Lock] = {}
         self.router = APIRouter()
 
         # --- Tool Catalog ---
@@ -1955,6 +1958,52 @@ class ToolsRouter:
                     detail=f"Invalid characters in workflow tool segment: {segment!r}",
                 )
 
+    async def _resolve_child_subagent_session_id(
+        self,
+        *,
+        project_id: UUID,
+        parent_run_id: str | None,
+        target_key: str,
+    ) -> str | None:
+        if not parent_run_id or not target_key:
+            return None
+        cache_key = f"{project_id}:{parent_run_id}"
+        parent_session_id = self._parent_run_sessions.get(cache_key)
+        if not parent_session_id:
+            try:
+                engine = get_transactions_engine()
+                async with engine.session() as db_sess:
+                    row = (
+                        await db_sess.execute(
+                            sa_text(
+                                "SELECT session_id FROM session_streams "
+                                "WHERE project_id = :pid AND turn_id = :rid AND session_id IS NOT NULL "
+                                "UNION ALL "
+                                "SELECT session_id FROM session_turns "
+                                "WHERE project_id = :pid AND CAST(id AS text) = :rid AND session_id IS NOT NULL "
+                                "LIMIT 1"
+                            ),
+                            {"pid": project_id, "rid": parent_run_id},
+                        )
+                    ).first()
+                    if row and row[0]:
+                        parent_session_id = str(row[0])
+            except Exception:
+                parent_session_id = None
+            if parent_session_id:
+                if len(self._parent_run_sessions) >= 2048:
+                    self._parent_run_sessions.pop(
+                        next(iter(self._parent_run_sessions)), None
+                    )
+                self._parent_run_sessions[cache_key] = parent_session_id
+        if not parent_session_id:
+            return None
+        derived = uuid5(
+            NAMESPACE_URL,
+            f"agenta-subagent:{project_id}:{parent_session_id}:{target_key}",
+        ).hex[:24]
+        return f"sub_{derived}"
+
     async def _call_workflow_tool(
         self,
         *,
@@ -2032,11 +2081,6 @@ class ToolsRouter:
         elif not isinstance(arguments, dict):
             arguments = {}
 
-        invoke_request = WorkflowServiceRequest(
-            references=references,
-            data=WorkflowServiceRequestData(inputs=arguments),
-        )
-
         # The child runs as its parent: same principal and authority, and it names the
         # parent run.
         child = _child_run_envelope(request)
@@ -2046,12 +2090,22 @@ class ToolsRouter:
         if denied is not None:
             return denied
         project_id = UUID(request.state.project_id)
+        child_session_id = await self._resolve_child_subagent_session_id(
+            project_id=project_id,
+            parent_run_id=child.context.parent_run_id,
+            target_key=remainder,
+        )
+        invoke_request = WorkflowServiceRequest(
+            references=references,
+            session_id=child_session_id,
+            data=WorkflowServiceRequestData(inputs=arguments),
+        )
         try:
             # Resolves the child's target once and leaves it on the request, so the
             # invoke runs what was checked.
             await self.run_admission.admit_request(
                 envelope=child,
-                session_id=None,
+                session_id=child_session_id,
                 project_id=project_id,
                 request=invoke_request,
                 boundary=CHILD_RUN_BOUNDARY,
@@ -2069,15 +2123,36 @@ class ToolsRouter:
         accept_header = (request.headers.get("accept") or "").lower()
         wants_ndjson = "application/x-ndjson" in accept_header
 
-        if not wants_ndjson:
-            try:
-                response = await invoke_fn(
+        async def _invoke_with_child_lock() -> Any:
+            if not child_session_id:
+                return await invoke_fn(
                     project_id=project_id,
                     user_id=user_id,
                     request=invoke_request,
                     envelope=child,
                     timeout_s=timeout_s,
                 )
+            lock_key = f"{project_id}:{child_session_id}"
+            lock = self._child_session_locks.get(lock_key)
+            if lock is None:
+                if len(self._child_session_locks) >= 2048:
+                    for k in list(self._child_session_locks.keys())[:512]:
+                        if not self._child_session_locks[k].locked():
+                            self._child_session_locks.pop(k, None)
+                lock = asyncio.Lock()
+                self._child_session_locks[lock_key] = lock
+            async with lock:
+                return await invoke_fn(
+                    project_id=project_id,
+                    user_id=user_id,
+                    request=invoke_request,
+                    envelope=child,
+                    timeout_s=timeout_s,
+                )
+
+        if not wants_ndjson:
+            try:
+                response = await _invoke_with_child_lock()
             except Exception as e:
                 log.exception("Workflow tool invocation failed")
                 raise HTTPException(
@@ -2104,15 +2179,7 @@ class ToolsRouter:
                 if existing is not None and not existing.task.done():
                     return existing
 
-            task = asyncio.create_task(
-                invoke_fn(
-                    project_id=project_id,
-                    user_id=user_id,
-                    request=invoke_request,
-                    envelope=child,
-                    timeout_s=timeout_s,
-                )
-            )
+            task = asyncio.create_task(_invoke_with_child_lock())
             created = _WorkflowToolFlight(flight_key, task)
             if flight_key is not None:
                 self._workflow_flights[flight_key] = created
@@ -2299,13 +2366,6 @@ def _oauth_card(
     safe_url = html_lib.escape(integration_url) if integration_url else None
     safe_agenta_url = html_lib.escape(agenta_url) if agenta_url else None
     safe_error = html_lib.escape(error) if error else None
-    agenta_origin = None
-    if agenta_url:
-        parsed_agenta_url = urlsplit(agenta_url)
-        if parsed_agenta_url.scheme and parsed_agenta_url.netloc:
-            agenta_origin = f"{parsed_agenta_url.scheme}://{parsed_agenta_url.netloc}"
-    agenta_post_message_origin_js = _json_for_inline_script(agenta_origin)
-
     # Tag the completion message with the connection's identity so the opener can tell
     # WHICH connection finished. The playground can have several connect flows live at
     # once (an agent may request multiple connections in one turn); without this, every
@@ -2319,18 +2379,16 @@ def _oauth_card(
     oauth_complete_message_js = _json_for_inline_script(oauth_complete_payload)
 
     accent = "#16a34a" if success else "#dc2626"
-    agenta_favicon = (
-        f"{safe_agenta_url}/assets/favicon.ico" if safe_agenta_url else None
+    brand_svg = (
+        '<div class="logo-brand" aria-label="80degrees">'
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="28" height="28" fill="none" aria-hidden="true">'
+        '<path d="M 376 310 A 154 154 0 1 1 336 142" stroke="#B2451F" stroke-width="60" stroke-linecap="round" />'
+        '<circle cx="424" cy="169" r="33" fill="#B2451F" />'
+        "</svg>"
+        "</div>"
     )
 
-    # Logo row: Agenta <> Integration (or single checkmark/cross on error)
-    if success and (agenta_favicon or safe_logo):
-        onerror_js = "this.style.display='none'"
-        agenta_img = (
-            f'<img src="{agenta_favicon}" alt="Agenta" class="logo logo-sm" onerror="{onerror_js}" />'
-            if agenta_favicon
-            else '<div class="logo-placeholder">A</div>'
-        )
+    if success and (safe_agenta_url or safe_logo):
         int_alt = safe_label or ""
         int_initial = (safe_label or "?")[0]
         integration_img = (
@@ -2340,7 +2398,7 @@ def _oauth_card(
         )
         logos_html = f"""
     <div class="logos">
-      {agenta_img}
+      {brand_svg}
       <span class="connector">&#8596;</span>
       {integration_img}
     </div>"""
@@ -2348,15 +2406,14 @@ def _oauth_card(
         icon = "✓" if success else "✕"
         logos_html = f'<div class="status-icon">{icon}</div>'
 
-    # Single-line heading or error message
     if success:
         name = safe_label or "the integration"
-        heading_html = f'<p class="h-line"><strong>Agenta</strong> successfully connected to <strong>{name}</strong></p>'
+        heading_html = f'<p class="h-line"><strong>80degrees</strong> successfully connected to <strong>{name}</strong></p>'
     else:
         heading_html = f'<p class="h-error">{safe_error or "Something went wrong"}</p>'
 
     agenta_btn = (
-        '<button id="agenta-return-btn" type="button" class="btn btn-primary" onclick="returnToAgenta(event);">Return to Agenta</button>'
+        '<button id="agenta-return-btn" type="button" class="btn btn-primary" onclick="returnToApp(event);">Return to 80degrees</button>'
         if safe_agenta_url
         else ""
     )
@@ -2367,7 +2424,7 @@ def _oauth_card(
         else ""
     )
     auto_return_html = (
-        '<p id="auto-return-text" class="auto-return">This tab will close automatically in 5 seconds...</p>'
+        '<p id="auto-return-text" class="auto-return">This tab will close automatically in 3 seconds...</p>'
         if success and safe_agenta_url
         else ""
     )
@@ -2382,12 +2439,12 @@ def _oauth_card(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Agenta ↔ {safe_label or "Integration"}</title>
+  <title>80degrees ↔ {safe_label or "Integration"}</title>
   <style>
     *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
     body {{
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #f4f4f5;
+      background: #f7f5f0;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -2415,10 +2472,15 @@ def _oauth_card(
       object-fit: contain;
       border-radius: 10px;
     }}
-    .logo-sm {{
-      width: 32px;
-      height: 32px;
-      border-radius: 6px;
+    .logo-brand {{
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      border: 1px solid #ece7df;
+      background: #faf8f5;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
     }}
     .logo-placeholder {{
       width: 48px;
@@ -2474,10 +2536,10 @@ def _oauth_card(
       cursor: pointer;
     }}
     .btn-primary {{
-      background: #18181b;
+      background: #B2451F;
       color: #fff;
     }}
-    .btn-primary:hover {{ background: #3f3f46; }}
+    .btn-primary:hover {{ background: #9a3a19; }}
     .btn-secondary {{
       background: #f4f4f5;
       color: #3f3f46;
@@ -2497,38 +2559,38 @@ def _oauth_card(
     {button_html}
   </div>
   <script>
-    const AGENTA_POST_MESSAGE_ORIGIN = {agenta_post_message_origin_js};
-    const AGENTA_OAUTH_COMPLETE = {oauth_complete_message_js};
+    const OAUTH_COMPLETE = {oauth_complete_message_js};
 
-    function returnToAgenta(event) {{
+    function returnToApp(event) {{
       if (event) {{
         event.preventDefault();
       }}
 
       try {{
-        if (window.opener && !window.opener.closed && AGENTA_POST_MESSAGE_ORIGIN) {{
-          window.opener.postMessage(AGENTA_OAUTH_COMPLETE, AGENTA_POST_MESSAGE_ORIGIN);
+        if (window.opener && !window.opener.closed) {{
+          window.opener.postMessage(OAUTH_COMPLETE, "*");
           window.opener.focus();
         }}
       }} catch (_e) {{
-        // Best effort focus only.
       }}
 
       try {{
         window.close();
       }} catch (_e) {{
-        // Ignore close errors.
       }}
       return false;
     }}
 
-    if (window.opener && AGENTA_POST_MESSAGE_ORIGIN) {{
-      window.opener.postMessage(AGENTA_OAUTH_COMPLETE, AGENTA_POST_MESSAGE_ORIGIN);
+    try {{
+      if (window.opener && !window.opener.closed) {{
+        window.opener.postMessage(OAUTH_COMPLETE, "*");
+      }}
+    }} catch (_e) {{
     }}
 
     const countdownEl = document.getElementById("auto-return-text");
     if (countdownEl) {{
-      let remaining = 5;
+      let remaining = 3;
 
       const render = () => {{
         const suffix = remaining === 1 ? "" : "s";
@@ -2545,7 +2607,7 @@ def _oauth_card(
         remaining -= 1;
         if (remaining <= 0) {{
           clearInterval(intervalId);
-          returnToAgenta();
+          returnToApp();
           return;
         }}
         render();

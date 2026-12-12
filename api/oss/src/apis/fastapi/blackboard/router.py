@@ -18,6 +18,9 @@ from oss.src.apis.fastapi.blackboard.models import (
     TasksListResponse,
 )
 from oss.src.apis.fastapi.sessions.watch import watch_event_stream
+from oss.src.apis.fastapi.shared.exceptions import FORBIDDEN_EXCEPTION
+from oss.src.core.access.permissions.service import check_action_access
+from oss.src.core.access.permissions.types import Permission
 from oss.src.core.blackboard.service import BlackboardService
 from oss.src.core.blackboard.types import (
     ActionApprovalCreate,
@@ -36,20 +39,35 @@ from oss.src.utils.logging import get_module_logger
 log = get_module_logger(__name__)
 
 
-def _resolve_project_id(request: Request, project_id: Optional[UUID] = None) -> UUID:
-    if project_id is not None:
-        return project_id
-    state_project_id = getattr(request.state, "project_id", None)
-    if state_project_id:
-        try:
-            return UUID(str(state_project_id))
-        except (ValueError, TypeError):
-            pass
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail="project_id is required via query parameter or request context",
-    )
+async def _authorize_project_id(
+    request: Request,
+    *,
+    permission: Permission,
+    project_id: Optional[UUID] = None,
+) -> UUID:
+    raw_state_project_id = getattr(request.state, "project_id", None)
+    raw_state_user_id = getattr(request.state, "user_id", None)
+    if not raw_state_project_id or not raw_state_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user_id and project_id context is required",
+        )
+    try:
+        authorized_project_id = UUID(str(raw_state_project_id))
+    except (ValueError, TypeError):
+        raise FORBIDDEN_EXCEPTION
 
+    if project_id is not None and project_id != authorized_project_id:
+        raise FORBIDDEN_EXCEPTION
+
+    if not await check_action_access(
+        user_uid=str(raw_state_user_id),
+        project_id=str(authorized_project_id),
+        permission=permission,
+    ):
+        raise FORBIDDEN_EXCEPTION
+
+    return authorized_project_id
 
 class BlackboardRouter:
     """FastAPI router for the autonomous company blackboard."""
@@ -170,7 +188,9 @@ class BlackboardRouter:
         body: TaskCreateRequest,
         project_id: Optional[UUID] = Query(None),
     ) -> TaskResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.EDIT_WORKFLOWS, project_id=project_id
+        )
         dto = BlackboardTaskCreate(
             title=body.title,
             description=body.description,
@@ -195,7 +215,9 @@ class BlackboardRouter:
         status: Optional[TaskStatus] = Query(None),
         assignee_agent_id: Optional[UUID] = Query(None),
     ) -> TasksListResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.VIEW_WORKFLOWS, project_id=project_id
+        )
         tasks = await self.service.list_tasks(
             project_id=resolved_project_id,
             status=status,
@@ -210,7 +232,9 @@ class BlackboardRouter:
         task_id: UUID,
         project_id: Optional[UUID] = Query(None),
     ) -> TaskResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.VIEW_WORKFLOWS, project_id=project_id
+        )
         task = await self.service.get_task(
             project_id=resolved_project_id,
             task_id=task_id,
@@ -230,7 +254,9 @@ class BlackboardRouter:
         body: TaskEditRequest,
         project_id: Optional[UUID] = Query(None),
     ) -> TaskResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.EDIT_WORKFLOWS, project_id=project_id
+        )
         dto = BlackboardTaskEdit(
             title=body.title,
             description=body.description,
@@ -262,7 +288,9 @@ class BlackboardRouter:
         body: ArtifactCreateRequest,
         project_id: Optional[UUID] = Query(None),
     ) -> ArtifactResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.EDIT_WORKFLOWS, project_id=project_id
+        )
         dto = BlackboardArtifactCreate(
             task_id=body.task_id,
             agent_id=body.agent_id,
@@ -284,7 +312,9 @@ class BlackboardRouter:
         task_id: Optional[UUID] = Query(None),
         type: Optional[ArtifactType] = Query(None),
     ) -> ArtifactsListResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.VIEW_WORKFLOWS, project_id=project_id
+        )
         artifacts = await self.service.list_artifacts(
             project_id=resolved_project_id,
             task_id=task_id,
@@ -301,7 +331,9 @@ class BlackboardRouter:
         body: ApprovalCreateRequest,
         project_id: Optional[UUID] = Query(None),
     ) -> ApprovalResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.EDIT_WORKFLOWS, project_id=project_id
+        )
         dto = ActionApprovalCreate(
             agent_id=body.agent_id,
             task_id=body.task_id,
@@ -321,7 +353,9 @@ class BlackboardRouter:
         project_id: Optional[UUID] = Query(None),
         status: Optional[ApprovalStatus] = Query(None),
     ) -> ApprovalsListResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.VIEW_WORKFLOWS, project_id=project_id
+        )
         approvals = await self.service.list_approvals(
             project_id=resolved_project_id,
             status=status,
@@ -335,7 +369,9 @@ class BlackboardRouter:
         approval_id: UUID,
         project_id: Optional[UUID] = Query(None),
     ) -> ApprovalResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.VIEW_WORKFLOWS, project_id=project_id
+        )
         approval = await self.service.get_approval(
             project_id=resolved_project_id,
             approval_id=approval_id,
@@ -355,7 +391,9 @@ class BlackboardRouter:
         body: ApprovalResolveRequest,
         project_id: Optional[UUID] = Query(None),
     ) -> ApprovalResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.EDIT_WORKFLOWS, project_id=project_id
+        )
         dto = ActionApprovalResolve(
             status=body.status,
             founder_notes=body.founder_notes,
@@ -380,7 +418,9 @@ class BlackboardRouter:
         request: Request,
         project_id: Optional[UUID] = Query(None),
     ) -> StreamingResponse:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.VIEW_WORKFLOWS, project_id=project_id
+        )
         stream = watch_event_stream(
             channel=blackboard_watch_channel(str(resolved_project_id)),
             pubsub_factory=lambda: get_streams_engine().get_redis().pubsub(),
@@ -404,7 +444,9 @@ class BlackboardRouter:
         request: Request,
         project_id: Optional[UUID] = Query(None),
     ) -> dict:
-        resolved_project_id = _resolve_project_id(request, project_id)
+        resolved_project_id = await _authorize_project_id(
+            request, permission=Permission.VIEW_WORKFLOWS, project_id=project_id
+        )
         from oss.src.core.blackboard.chief_of_staff import ChiefOfStaffEngine
         engine = ChiefOfStaffEngine(blackboard_service=self.service)
         return await engine.generate_briefing(project_id=resolved_project_id)

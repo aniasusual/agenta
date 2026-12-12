@@ -1,13 +1,14 @@
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from starlette.testclient import TestClient
 
 from oss.src.apis.fastapi.blackboard.router import BlackboardRouter
+from oss.src.core.access.permissions.types import Permission
 from oss.src.core.blackboard.interface import BlackboardDAOInterface
 from oss.src.core.blackboard.service import BlackboardService
 from oss.src.core.blackboard.types import (
@@ -195,17 +196,50 @@ async def test_blackboard_service_dependency_unblocking():
     assert unblocked_calls[0].kwargs["task"]["id"] == task_b.id
 
 
+def _make_scoped_blackboard_app(
+    router: BlackboardRouter,
+) -> FastAPI:
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def inject_auth_scope(request: Request, call_next):
+        auth_proj = request.headers.get("x-test-auth-project-id")
+        auth_user = request.headers.get("x-test-auth-user-id")
+        if auth_proj:
+            request.state.project_id = auth_proj
+        if auth_user:
+            request.state.user_id = auth_user
+        return await call_next(request)
+
+    app.include_router(router.router, prefix="/blackboard")
+    return app
+
+
 def test_blackboard_fastapi_router_end_to_end():
     dao = InMemoryBlackboardDAO()
     service = BlackboardService(blackboard_dao=dao, watch_publisher=None)
     router = BlackboardRouter(blackboard_service=service)
 
-    app = FastAPI()
-    app.include_router(router.router, prefix="/blackboard")
-    client = TestClient(app)
-
     project_id = str(uuid4())
+    user_id = str(uuid4())
+    auth_headers = {
+        "x-test-auth-project-id": project_id,
+        "x-test-auth-user-id": user_id,
+    }
 
+    app = _make_scoped_blackboard_app(router)
+    client = TestClient(app)
+    client.headers.update(auth_headers)
+
+    with patch(
+        "oss.src.apis.fastapi.blackboard.router.check_action_access",
+        new_callable=AsyncMock,
+        return_value=True,
+    ):
+        _run_blackboard_e2e_assertions(client, project_id)
+
+
+def _run_blackboard_e2e_assertions(client: TestClient, project_id: str) -> None:
     # 1. POST /blackboard/tasks
     create_res = client.post(
         f"/blackboard/tasks?project_id={project_id}",
@@ -287,3 +321,145 @@ def test_blackboard_fastapi_router_end_to_end():
     approvals_res = client.get(f"/blackboard/approvals?project_id={project_id}&status=approved")
     assert approvals_res.status_code == 200
     assert approvals_res.json()["count"] == 1
+
+
+def test_blackboard_router_rejects_unauthenticated_cross_tenant_idor_and_forbidden_rbac():
+    dao = InMemoryBlackboardDAO()
+    service = BlackboardService(blackboard_dao=dao, watch_publisher=None)
+    router = BlackboardRouter(blackboard_service=service)
+    app = _make_scoped_blackboard_app(router)
+
+    project_a = str(uuid4())
+    project_b = str(uuid4())
+    user_a = str(uuid4())
+
+    # Seed a real task, artifact, and approval in Project A & Project B so every route has real IDs
+    with patch(
+        "oss.src.apis.fastapi.blackboard.router.check_action_access",
+        new_callable=AsyncMock,
+        return_value=True,
+    ):
+        seed_a = TestClient(app)
+        seed_a.headers.update({"x-test-auth-project-id": project_a, "x-test-auth-user-id": user_a})
+        a_task = seed_a.post("/blackboard/tasks", json={"title": "Project A Task"}).json()["task"]
+        a_app = seed_a.post(
+            "/blackboard/approvals",
+            json={"action_type": "publish_post", "payload": {"body": "hello"}},
+        ).json()["approval"]
+
+        seed_b = TestClient(app)
+        seed_b.headers.update({"x-test-auth-project-id": project_b, "x-test-auth-user-id": str(uuid4())})
+        b_task = seed_b.post("/blackboard/tasks", json={"title": "Secret B Roadmap"}).json()["task"]
+        b_app = seed_b.post(
+            "/blackboard/approvals",
+            json={"action_type": "deploy_prod", "payload": {"env": "prod"}},
+        ).json()["approval"]
+
+    def all_12_endpoint_Specs(target_proj: str, target_task_id: str, target_app_id: str):
+        q = f"?project_id={target_proj}" if target_proj else ""
+        return [
+            ("POST", f"/blackboard/tasks{q}", {"title": "New Task"}, False),
+            ("GET", f"/blackboard/tasks{q}", None, True),
+            ("GET", f"/blackboard/tasks/{target_task_id}{q}", None, True),
+            ("PATCH", f"/blackboard/tasks/{target_task_id}{q}", {"status": "in_progress"}, False),
+            ("POST", f"/blackboard/artifacts{q}", {"type": "research", "title": "Art", "data": {}}, False),
+            ("GET", f"/blackboard/artifacts{q}", None, True),
+            ("POST", f"/blackboard/approvals{q}", {"action_type": "publish_post", "payload": {}}, False),
+            ("GET", f"/blackboard/approvals{q}", None, True),
+            ("GET", f"/blackboard/approvals/{target_app_id}{q}", None, True),
+            ("POST", f"/blackboard/approvals/{target_app_id}/resolve{q}", {"status": "approved"}, False),
+            ("GET", f"/blackboard/briefing{q}", None, True),
+            ("GET", f"/blackboard/watch{q}", None, True),
+        ]
+
+    def call_ep(c: TestClient, method: str, url: str, body):
+        if method == "GET":
+            return c.get(url)
+        if method == "POST":
+            return c.post(url, json=body)
+        if method == "PATCH":
+            return c.patch(url, json=body)
+        raise AssertionError(f"Unexpected method {method}")
+
+    # Vector 1: Completely unauthenticated -> all 12 endpoints return 401 even when ?project_id= is supplied
+    unauth_client = TestClient(app)
+    for method, url, body, _is_read in all_12_endpoint_Specs(project_a, a_task["id"], a_app["id"]):
+        res = call_ep(unauth_client, method, url, body)
+        assert res.status_code == 401, f"Expected 401 on unauth {method} {url}, got {res.status_code}"
+
+    # Vector 2: Partial auth state (missing user_id OR missing project_id) -> all 12 endpoints return 401
+    for partial_headers in [
+        {"x-test-auth-project-id": project_a},
+        {"x-test-auth-user-id": user_a},
+    ]:
+        partial_client = TestClient(app)
+        partial_client.headers.update(partial_headers)
+        for method, url, body, _is_read in all_12_endpoint_Specs(project_a, a_task["id"], a_app["id"]):
+            res = call_ep(partial_client, method, url, body)
+            assert res.status_code == 401, f"Expected 401 on partial {partial_headers} {method} {url}"
+
+    # Vector 3: Malformed non-UUID request.state.project_id -> all 12 endpoints return 403
+    malformed_client = TestClient(app)
+    malformed_client.headers.update(
+        {"x-test-auth-project-id": "not-a-valid-uuid", "x-test-auth-user-id": user_a}
+    )
+    for method, url, body, _is_read in all_12_endpoint_Specs("", a_task["id"], a_app["id"]):
+        res = call_ep(malformed_client, method, url, body)
+        assert res.status_code == 403, f"Expected 403 on malformed project_id {method} {url}"
+
+    tenant_a_client = TestClient(app)
+    tenant_a_client.headers.update(
+        {"x-test-auth-project-id": project_a, "x-test-auth-user-id": user_a}
+    )
+
+    # Vector 4: Cross-tenant IDOR (Project A principal passing ?project_id=Project_B) -> all 12 endpoints return 403
+    with patch(
+        "oss.src.apis.fastapi.blackboard.router.check_action_access",
+        new_callable=AsyncMock,
+        return_value=True,
+    ):
+        for method, url, body, _is_read in all_12_endpoint_Specs(project_b, b_task["id"], b_app["id"]):
+            res = call_ep(tenant_a_client, method, url, body)
+            assert res.status_code == 403, f"Expected 403 on cross-tenant {method} {url}, got {res.status_code}"
+
+        # Without ?project_id= override, Project B's task/approval IDs are isolated (404 under Project A)
+        assert tenant_a_client.get(f"/blackboard/tasks/{b_task['id']}").status_code == 404
+        assert tenant_a_client.patch(f"/blackboard/tasks/{b_task['id']}", json={"status": "done"}).status_code == 404
+        assert tenant_a_client.get(f"/blackboard/approvals/{b_app['id']}").status_code == 404
+        assert tenant_a_client.post(
+            f"/blackboard/approvals/{b_app['id']}/resolve",
+            json={"status": "approved"},
+        ).status_code == 404
+
+    # Vector 5: Read-only Viewer RBAC (VIEW_WORKFLOWS=True, EDIT_WORKFLOWS=False) across all 12 endpoints
+    async def viewer_only_access(*, user_uid: str, project_id: str, permission: Permission):
+        assert user_uid == user_a
+        assert project_id == project_a
+        return permission == Permission.VIEW_WORKFLOWS
+
+    with (
+        patch(
+            "oss.src.apis.fastapi.blackboard.router.check_action_access",
+            side_effect=viewer_only_access,
+        ),
+        patch(
+            "oss.src.apis.fastapi.blackboard.router.watch_event_stream",
+            return_value=iter([b": heartbeat\n\n"]),
+        ),
+    ):
+        for method, url, body, is_read in all_12_endpoint_Specs(project_a, a_task["id"], a_app["id"]):
+            res = call_ep(tenant_a_client, method, url, body)
+            if is_read:
+                assert res.status_code == 200, f"Viewer should pass read {method} {url}, got {res.status_code}"
+            else:
+                assert res.status_code == 403, f"Viewer must be 403 on write {method} {url}, got {res.status_code}"
+
+    # Vector 6: Zero-permission principal (check_action_access -> False for everything) -> all 12 endpoints return 403
+    with patch(
+        "oss.src.apis.fastapi.blackboard.router.check_action_access",
+        new_callable=AsyncMock,
+        return_value=False,
+    ):
+        for method, url, body, _is_read in all_12_endpoint_Specs(project_a, a_task["id"], a_app["id"]):
+            res = call_ep(tenant_a_client, method, url, body)
+            assert res.status_code == 403, f"Zero-perm principal must be 403 on {method} {url}, got {res.status_code}"
