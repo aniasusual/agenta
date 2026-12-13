@@ -1242,22 +1242,23 @@ class PlatformAdminAccountsService:
                 bootstrap_email = "founder@80degrees.local"
             if not bootstrap_email:
                 raise AdminUserNotFoundError(dto.user_id or dto.uid or "unknown")
-            await self.create_simple_accounts(
-                dto=AdminSimpleAccountsCreate(
-                    accounts={
-                        "user": AdminSimpleAccountCreate(
-                            user=AdminUserCreate(
-                                email=bootstrap_email,
-                                name=dto.name,
-                            ),
-                            options=AdminAccountCreateOptions(
-                                create_api_keys=True,
-                                return_api_keys=False,
-                                seed_defaults=False,
-                            ),
-                        )
-                    }
-                )
+            await self._create_one_simple_account(
+                entry=AdminSimpleAccountCreate(
+                    user=AdminUserCreate(
+                        email=bootstrap_email,
+                        name=dto.name,
+                    ),
+                    options=AdminAccountCreateOptions(
+                        create_api_keys=True,
+                        return_api_keys=False,
+                        seed_defaults=False,
+                    ),
+                ),
+                global_options=AdminAccountCreateOptions(
+                    create_api_keys=True,
+                    return_api_keys=False,
+                    seed_defaults=False,
+                ),
             )
             resolved = await _db_resolve_tenant_context(
                 email=bootstrap_email,
@@ -1605,9 +1606,28 @@ class PlatformAdminAccountsService:
         dto: AdminSimpleAccountsProjectsCreate,
     ) -> AdminAccountsResponse:
         options = dto.options or AdminAccountCreateOptions()
+        project_memberships = None
+        org_ref = dto.project.organization_ref
+        org_db = None
+        if org_ref and org_ref.id:
+            try:
+                org_db = await _db_get_org_by_id(UUID(str(org_ref.id)))
+            except Exception:
+                org_db = None
+        elif org_ref and org_ref.slug:
+            org_db = await _db_get_org_by_slug(org_ref.slug)
+        if org_db and getattr(org_db, "owner_id", None):
+            project_memberships = {
+                "prj_owner": AdminProjectMembershipCreate(
+                    project_ref=EntityRef(ref="prj"),
+                    user_ref=EntityRef(id=str(org_db.owner_id)),
+                    role="owner",
+                )
+            }
         graph_dto = AdminAccountsCreate(
             options=options,
             projects={"prj": dto.project},
+            project_memberships=project_memberships,
         )
         return await self.create_accounts(dto=graph_dto)
 

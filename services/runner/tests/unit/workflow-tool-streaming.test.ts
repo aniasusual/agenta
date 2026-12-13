@@ -183,4 +183,96 @@ describe("Slice 3 — Streaming NDJSON Keepalive & Relay Abort Propagation for w
       await closeServer(server);
     }
   });
+
+  it("rewrites host.docker.internal/localhost callback endpoints to AGENTA_API_INTERNAL_URL and sends identity encoding + x-agenta-parent-session-id", async () => {
+    let seenHeaders: Record<string, string | string[] | undefined> = {};
+    let seenPath = "";
+    const server = createServer((req, res) => {
+      seenHeaders = req.headers;
+      seenPath = req.url ?? "";
+      res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+      res.write(
+        JSON.stringify({
+          kind: "result",
+          call: {
+            data: { role: "tool", content: "Direct internal hop OK" },
+            status: { code: "STATUS_CODE_OK" },
+          },
+        }) + "\n",
+      );
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address() as { port: number };
+    const prevInternal = process.env.AGENTA_API_INTERNAL_URL;
+    process.env.AGENTA_API_INTERNAL_URL = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const out = await callAgentaTool(
+        "http://host.docker.internal/api/tools/call",
+        "ApiKey test-key",
+        "workflow.variant.product-0002",
+        "call_direct_hop_1",
+        { prompt: "Check internal hop" },
+        { parentSessionId: "sess_cos_thread_live_1" },
+      );
+      expect(out).toBe("Direct internal hop OK");
+      expect(seenPath).toBe("/api/tools/call");
+      expect(String(seenHeaders["accept"])).toContain("application/x-ndjson");
+      expect(seenHeaders["accept-encoding"]).toBe("identity");
+      expect(seenHeaders["x-agenta-parent-session-id"]).toBe("sess_cos_thread_live_1");
+    } finally {
+      if (prevInternal === undefined) {
+        delete process.env.AGENTA_API_INTERNAL_URL;
+      } else {
+        process.env.AGENTA_API_INTERNAL_URL = prevInternal;
+      }
+      await closeServer(server);
+    }
+  });
+
+  it("transparently reconnects once on mid-stream TCP drop and completes the single-flight workflow.variant.* call", async () => {
+    let connectionCount = 0;
+    const server = createServer((_req, res) => {
+      connectionCount += 1;
+      res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+      res.write(JSON.stringify({ kind: "heartbeat", ts: Date.now() }) + "\n");
+      if (connectionCount === 1) {
+        // Simulate mid-stream TCP socket drop (undici TypeError: terminated)
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 25);
+        return;
+      }
+      setTimeout(() => {
+        res.write(
+          JSON.stringify({
+            kind: "result",
+            call: {
+              data: { role: "tool", content: "Recovered via single-flight reconnect" },
+              status: { code: "STATUS_CODE_OK" },
+            },
+          }) + "\n",
+        );
+        res.end();
+      }, 30);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address() as { port: number };
+
+    try {
+      const out = await callAgentaTool(
+        `http://127.0.0.1:${addr.port}/api/tools/call`,
+        "ApiKey test-key",
+        "workflow.variant.growth-0005",
+        "call_reconnect_wf_1",
+        { prompt: "Long subagent analysis" },
+        { parentSessionId: "sess_cos_parent_1" },
+      );
+      expect(connectionCount).toBe(2);
+      expect(out).toBe("Recovered via single-flight reconnect");
+    } finally {
+      await closeServer(server);
+    }
+  });
 });

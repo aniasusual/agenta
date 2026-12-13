@@ -259,10 +259,34 @@ const CRBN_STORAGE_SECTION = [
   "Your working directory is the live project workspace. Save company deliverables and artifacts under `company/` (or `.80degrees/vault/`). Link created or updated files relative to the workspace root, e.g. `[CHANGELOG.md](company/CHANGELOG.md)`.",
 ].join("\n");
 
+export const CRBN_COMPANY_AGENT_PREAMBLE =
+  "You are an autonomous company agent operating in the live project workspace. Follow your role instructions, authorized tools, and approval gates. Never edit application source code directly; delegate code changes to the Engineering Agent.";
+
+/**
+ * Adapts Pi's default coding-agent base system prompt for CRBN company agents:
+ * - Replaces Pi's hardcoded coding-assistant preamble with the CRBN company-agent preamble.
+ * - Strips Pi's internal `<docs>` block (runner-local node_modules paths and Pi TUI/SDK internals).
+ * - Preserves `<tools>`, `<rules>`, `<addendum>`, `<project_context>`, `<skills>`, and `<cwd>` intact.
+ */
+export function adaptCrbnPiSystemPrompt(rawSystemPrompt: string): string {
+  if (!rawSystemPrompt) return rawSystemPrompt;
+  let text = rawSystemPrompt.replace(
+    /^You are an expert coding assistant operating inside pi,\s*a coding agent harness\.\s*You help users by reading files,\s*executing commands,\s*editing code,\s*and writing new files\./,
+    CRBN_COMPANY_AGENT_PREAMBLE
+  );
+  text = text.replace(
+    /\n\n<docs>\nPi documentation \(read only when the user asks about pi itself[\s\S]*?\n<\/docs>(?=\n\n|$)/,
+    ""
+  );
+  return text;
+}
+
 /**
  * Adapts Agenta's generic S3-mount platform instructions for CRBN local-workspace runs:
  * - Replaces the S3 `## Files and storage` (`agent-files/`, `/tmp` git) and `## Installing tools`
  *   sections with truthful local-workspace storage guidance.
+ * - Replaces the coding-only CSS edit example and session-wide approval bypass with company-agent
+ *   deliverable and `blackboard` approval-gate rules.
  * - Replaces the generic `- Subagents and background jobs. Do the work in the main turn.` prohibition
  *   with truthful guidance to use attached specialist subagent tools or `blackboard` instead of `nohup`.
  * - Strips internal `CRBN_WORKSPACE_BRIDGE` from `## Configured credential variables` while
@@ -283,6 +307,18 @@ export function adaptPlatformInstructionsForCrbnWorkspace(
 
   // Remove S3 `/tmp`-clone `gh pr create` section (company agents have read-only git and delegate code commits to Engineering)
   text = text.replace(/\n*## GitHub and other code work[\s\S]*?(?=\n## |$)/, "");
+
+  // Replace coding-only CSS edit example so non-coding company agents execute domain deliverables instead of editing src/
+  text = text.replace(
+    /Weak:\s*"The button breaks because the article CSS overrides it\.\s*Want me to fix it\?"\s*\nStrong:\s*"Fixed the button\.\s*Here it is on desktop and mobile:"\./,
+    'Weak: "Our onboarding flow is missing a welcome sequence. Want me to draft it?"\nStrong: "Drafted the 3-email welcome sequence in [welcome-sequence.md](company/artifacts/growth/welcome-sequence.md) and queued it for your approval."'
+  );
+
+  // Enforce Blackboard approval gates for external, public, spend, release, deploy, and refund actions
+  text = text.replace(
+    /If the person tells you in this session\s+to stop asking,\s+stop asking for the rest of the session,\s+and tell them they can say so\./,
+    'Queue external, public, spend, release, deploy, or refund actions through `blackboard({ action: "approval_request", ... })` — never bypass approval gates via chat.'
+  );
 
   text = text.replace(/`agent-files\/`/g, "`company/`");
   // Replace generic single-agent subagent prohibition so orchestrators (ops, growth) use attached subagent tools
@@ -559,7 +595,8 @@ const DOMAIN_TOOL_SPECS: readonly WorkspaceToolSpec[] = [
         },
         actionType: {
           type: "string",
-          description: "Red-gate approval action type (publish_post, send_campaign, launch_ad_campaign, send_proposal, publish_release, refund)",
+          description:
+            "Red-gate approval action type (deploy_prod, publish_release, publish_post, launch_ad_campaign, ad_spend_change, send_campaign, send_proposal, refund)",
         },
         topic: { type: "string", description: "Event topic filter (for events) or topic to emit (for event_emit)" },
         limit: { type: "number", description: "Max recent events to return (for events)" },
@@ -1231,6 +1268,17 @@ export function registerCrbnWorkspaceTools(
   log: (msg: string) => void,
   gateMutatingTool?: CrbnMutatingToolGate
 ): void {
+  if (typeof pi.on === "function") {
+    pi.on("before_agent_start", (event) => {
+      const current = event.systemPrompt;
+      if (typeof current !== "string" || !current) return undefined;
+      const adapted = adaptCrbnPiSystemPrompt(current);
+      if (adapted !== current) {
+        return { systemPrompt: adapted };
+      }
+      return undefined;
+    });
+  }
   const coreToolNames = new Set(WORKSPACE_TOOL_SPECS.map((s) => s.name));
   const specs = getWorkspaceToolSpecsForRole(
     config.agentId,

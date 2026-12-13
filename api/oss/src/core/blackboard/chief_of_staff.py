@@ -84,36 +84,57 @@ class ChiefOfStaffEngine:
         - Pending founder approvals
         - Recent artifacts
         """
-        tasks: List[BlackboardTask] = await self.service.list_tasks(project_id=project_id)
-        approvals = await self.service.list_approvals(project_id=project_id, status=ApprovalStatus.PENDING)
-        artifacts = await self.service.list_artifacts(project_id=project_id)
+        task_counts = await self.service.count_tasks_by_status(project_id=project_id)
+        in_progress: List[BlackboardTask] = await self.service.list_tasks(
+            project_id=project_id,
+            status=TaskStatus.IN_PROGRESS,
+        )
+        blocked: List[BlackboardTask] = await self.service.list_tasks(
+            project_id=project_id,
+            status=TaskStatus.BLOCKED,
+        )
+        approvals = await self.service.list_approvals(
+            project_id=project_id,
+            status=ApprovalStatus.PENDING,
+        )
+        total_artifacts = await self.service.count_artifacts(project_id=project_id)
+        recent_artifacts = await self.service.list_artifacts(
+            project_id=project_id,
+            limit=5,
+        )
 
-        backlog = [t for t in tasks if t.status == TaskStatus.BACKLOG]
-        in_progress = [t for t in tasks if t.status == TaskStatus.IN_PROGRESS]
-        review = [t for t in tasks if t.status == TaskStatus.REVIEW]
-        done = [t for t in tasks if t.status == TaskStatus.DONE]
-        blocked = [t for t in tasks if t.status == TaskStatus.BLOCKED]
+        backlog_count = task_counts.get(TaskStatus.BACKLOG, 0)
+        in_progress_count = task_counts.get(TaskStatus.IN_PROGRESS, len(in_progress))
+        review_count = task_counts.get(TaskStatus.REVIEW, 0)
+        done_count = task_counts.get(TaskStatus.DONE, 0)
+        blocked_count = task_counts.get(TaskStatus.BLOCKED, len(blocked))
+        total_tasks = sum(task_counts.values())
 
-        summary = f"Company Status: {len(done)} tasks completed, {len(in_progress)} currently in progress."
-        if blocked:
-            summary += f" {len(blocked)} tasks are waiting on dependencies."
+        summary = (
+            f"Company Status: {done_count} tasks completed, "
+            f"{in_progress_count} currently in progress."
+        )
+        if blocked_count:
+            summary += f" {blocked_count} tasks are waiting on dependencies."
         if approvals:
-            summary += f" Attention required: {len(approvals)} action(s) waiting in Founder Inbox."
+            summary += (
+                f" Attention required: {len(approvals)} action(s) waiting in Founder Inbox."
+            )
 
         return {
             "summary": summary,
             "metrics": {
-                "total_tasks": len(tasks),
-                "backlog": len(backlog),
-                "in_progress": len(in_progress),
-                "review": len(review),
-                "done": len(done),
-                "blocked": len(blocked),
+                "total_tasks": total_tasks,
+                "backlog": backlog_count,
+                "in_progress": in_progress_count,
+                "review": review_count,
+                "done": done_count,
+                "blocked": blocked_count,
                 "pending_approvals": len(approvals),
-                "total_artifacts": len(artifacts),
+                "total_artifacts": total_artifacts,
             },
             "pending_approvals": [a.model_dump() for a in approvals],
             "active_tasks": [t.model_dump() for t in in_progress],
             "blocked_tasks": [t.model_dump() for t in blocked],
-            "recent_artifacts": [a.model_dump() for a in artifacts[:5]],
+            "recent_artifacts": [a.model_dump() for a in recent_artifacts],
         }

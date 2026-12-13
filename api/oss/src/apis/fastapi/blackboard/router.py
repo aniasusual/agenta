@@ -28,8 +28,10 @@ from oss.src.core.blackboard.types import (
     ApprovalStatus,
     ArtifactType,
     BlackboardArtifactCreate,
+    BlackboardConflictError,
     BlackboardTaskCreate,
     BlackboardTaskEdit,
+    BlackboardValidationError,
     TaskStatus,
 )
 from oss.src.dbs.redis.blackboard.watch import blackboard_watch_channel
@@ -191,20 +193,14 @@ class BlackboardRouter:
         resolved_project_id = await _authorize_project_id(
             request, permission=Permission.EDIT_WORKFLOWS, project_id=project_id
         )
-        dto = BlackboardTaskCreate(
-            title=body.title,
-            description=body.description,
-            assignee_agent_id=body.assignee_agent_id,
-            status=body.status,
-            priority=body.priority,
-            dependencies=body.dependencies,
-            step_id=body.step_id,
-            commit_hash=body.commit_hash,
-        )
-        task = await self.service.create_task(
-            project_id=resolved_project_id,
-            task_create=dto,
-        )
+        dto = BlackboardTaskCreate(**body.model_dump())
+        try:
+            task = await self.service.create_task(
+                project_id=resolved_project_id,
+                task_create=dto,
+            )
+        except BlackboardValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return TaskResponse(task=task)
 
     async def list_tasks(
@@ -257,21 +253,15 @@ class BlackboardRouter:
         resolved_project_id = await _authorize_project_id(
             request, permission=Permission.EDIT_WORKFLOWS, project_id=project_id
         )
-        dto = BlackboardTaskEdit(
-            title=body.title,
-            description=body.description,
-            assignee_agent_id=body.assignee_agent_id,
-            status=body.status,
-            priority=body.priority,
-            dependencies=body.dependencies,
-            step_id=body.step_id,
-            commit_hash=body.commit_hash,
-        )
-        task = await self.service.update_task(
-            project_id=resolved_project_id,
-            task_id=task_id,
-            task_edit=dto,
-        )
+        dto = BlackboardTaskEdit(**body.model_dump(exclude_unset=True))
+        try:
+            task = await self.service.update_task(
+                project_id=resolved_project_id,
+                task_id=task_id,
+                task_edit=dto,
+            )
+        except BlackboardValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not task:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -311,6 +301,7 @@ class BlackboardRouter:
         project_id: Optional[UUID] = Query(None),
         task_id: Optional[UUID] = Query(None),
         type: Optional[ArtifactType] = Query(None),
+        limit: Optional[int] = Query(None, ge=1, le=500),
     ) -> ArtifactsListResponse:
         resolved_project_id = await _authorize_project_id(
             request, permission=Permission.VIEW_WORKFLOWS, project_id=project_id
@@ -319,9 +310,9 @@ class BlackboardRouter:
             project_id=resolved_project_id,
             task_id=task_id,
             artifact_type=type,
+            limit=limit,
         )
         return ArtifactsListResponse(count=len(artifacts), artifacts=artifacts)
-
     # --- APPROVALS ENDPOINTS ----------------------------------------------- #
 
     async def create_approval(
@@ -394,15 +385,20 @@ class BlackboardRouter:
         resolved_project_id = await _authorize_project_id(
             request, permission=Permission.EDIT_WORKFLOWS, project_id=project_id
         )
-        dto = ActionApprovalResolve(
-            status=body.status,
-            founder_notes=body.founder_notes,
-        )
-        approval = await self.service.resolve_approval(
-            project_id=resolved_project_id,
-            approval_id=approval_id,
-            resolve=dto,
-        )
+        dto = ActionApprovalResolve(**body.model_dump(exclude_unset=True))
+        try:
+            approval = await self.service.resolve_approval(
+                project_id=resolved_project_id,
+                approval_id=approval_id,
+                resolve=dto,
+            )
+        except BlackboardValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except BlackboardConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
         if not approval:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

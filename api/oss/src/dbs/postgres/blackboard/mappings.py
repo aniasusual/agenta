@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, List, Optional
 from uuid import UUID
 
 from oss.src.core.blackboard.types import (
@@ -41,40 +41,47 @@ def task_dbe_from_create(
     )
 
 
+def parse_task_dependencies(raw_dependencies: Any) -> List[UUID]:
+    deps: List[UUID] = []
+    if isinstance(raw_dependencies, list):
+        for d in raw_dependencies:
+            try:
+                deps.append(UUID(str(d)))
+            except (ValueError, TypeError):
+                continue
+    return deps
+
+
 def task_dbe_apply_edit(
     *,
     dbe: BlackboardTaskDBE,
     dto: BlackboardTaskEdit,
 ) -> BlackboardTaskDBE:
-    if dto.title is not None:
+    fields = dto.model_fields_set
+    if "title" in fields and dto.title is not None:
         dbe.title = dto.title
-    if dto.description is not None:
+    if "description" in fields:
         dbe.description = dto.description
-    if dto.assignee_agent_id is not None:
+    if "assignee_agent_id" in fields:
         dbe.assignee_agent_id = dto.assignee_agent_id
-    if dto.status is not None:
+    if "status" in fields and dto.status is not None:
         dbe.status = dto.status.value if isinstance(dto.status, TaskStatus) else dto.status
-    if dto.priority is not None:
-        dbe.priority = dto.priority.value if isinstance(dto.priority, TaskPriority) else dto.priority
-    if dto.dependencies is not None:
+    if "priority" in fields and dto.priority is not None:
+        dbe.priority = (
+            dto.priority.value if isinstance(dto.priority, TaskPriority) else dto.priority
+        )
+    if "dependencies" in fields and dto.dependencies is not None:
         dbe.dependencies = [str(d) for d in dto.dependencies]
-    if dto.step_id is not None:
+    if "step_id" in fields:
         dbe.step_id = dto.step_id
-    if dto.commit_hash is not None:
+    if "commit_hash" in fields:
         dbe.commit_hash = dto.commit_hash
     dbe.updated_at = datetime.now(timezone.utc)
     return dbe
 
 
 def task_dto_from_dbe(dbe: BlackboardTaskDBE) -> BlackboardTask:
-    deps = []
-    if isinstance(dbe.dependencies, list):
-        for d in dbe.dependencies:
-            try:
-                deps.append(UUID(str(d)))
-            except (ValueError, TypeError):
-                continue
-
+    deps = parse_task_dependencies(dbe.dependencies)
     return BlackboardTask(
         id=dbe.id,
         project_id=dbe.project_id,
@@ -149,10 +156,11 @@ def approval_dbe_apply_resolve(
     dto: ActionApprovalResolve,
 ) -> ActionApprovalDBE:
     dbe.status = dto.status.value if isinstance(dto.status, ApprovalStatus) else dto.status
-    if dto.founder_notes is not None:
+    if "founder_notes" in dto.model_fields_set:
         dbe.founder_notes = dto.founder_notes
-    dbe.resolved_at = datetime.now(timezone.utc)
-    dbe.updated_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    dbe.resolved_at = now
+    dbe.updated_at = now
     return dbe
 
 

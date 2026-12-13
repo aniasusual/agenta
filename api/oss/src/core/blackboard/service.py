@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Dict, List, Optional
 from uuid import UUID
 
 from oss.src.core.blackboard.interface import BlackboardDAOInterface
@@ -45,13 +45,6 @@ class BlackboardService:
         project_id: UUID,
         task_create: BlackboardTaskCreate,
     ) -> BlackboardTask:
-        # If task has dependencies and status is not explicitly set, determine if blocked
-        if task_create.dependencies and task_create.status == TaskStatus.BACKLOG:
-            all_tasks = await self.dao.list_tasks(project_id=project_id)
-            done_ids = {t.id for t in all_tasks if t.status == TaskStatus.DONE}
-            if not all(d in done_ids for d in task_create.dependencies):
-                task_create.status = TaskStatus.BLOCKED
-
         task = await self.dao.create_task(
             project_id=project_id,
             task_create=task_create,
@@ -84,7 +77,7 @@ class BlackboardService:
         task_id: UUID,
         task_edit: BlackboardTaskEdit,
     ) -> Optional[BlackboardTask]:
-        task = await self.dao.update_task(
+        task, unblocked_tasks = await self.dao.update_task_and_unblock_dependents(
             project_id=project_id,
             task_id=task_id,
             task_edit=task_edit,
@@ -92,16 +85,18 @@ class BlackboardService:
         if not task:
             return None
 
-        # Check dependency unblocking if task completed
-        if task_edit.status == TaskStatus.DONE:
-            await self._resolve_dependent_tasks(project_id=project_id, completed_task_id=task_id)
-
         if self.watch:
             await self.watch.publish_task_event(
                 project_id=str(project_id),
                 event="task_updated",
                 task=task.model_dump(),
             )
+            for unblocked in unblocked_tasks:
+                await self.watch.publish_task_event(
+                    project_id=str(project_id),
+                    event="task_unblocked",
+                    task=unblocked.model_dump(),
+                )
 
         return task
 
@@ -118,35 +113,12 @@ class BlackboardService:
             assignee_agent_id=assignee_agent_id,
         )
 
-    async def _resolve_dependent_tasks(
+    async def count_tasks_by_status(
         self,
         *,
         project_id: UUID,
-        completed_task_id: UUID,
-    ) -> None:
-        """Find any tasks blocked on `completed_task_id` and unblock them if all
-        their dependencies are now done."""
-        all_tasks = await self.dao.list_tasks(project_id=project_id)
-        done_ids = {t.id for t in all_tasks if t.status == TaskStatus.DONE}
-        done_ids.add(completed_task_id)
-
-        for candidate in all_tasks:
-            if candidate.status == TaskStatus.BLOCKED and candidate.dependencies:
-                if completed_task_id in candidate.dependencies:
-                    # Check if all dependencies are satisfied
-                    if all(dep in done_ids for dep in candidate.dependencies):
-                        unblocked = await self.dao.update_task(
-                            project_id=project_id,
-                            task_id=candidate.id,
-                            task_edit=BlackboardTaskEdit(status=TaskStatus.IN_PROGRESS),
-                        )
-                        if unblocked and self.watch:
-                            await self.watch.publish_task_event(
-                                project_id=str(project_id),
-                                event="task_unblocked",
-                                task=unblocked.model_dump(),
-                            )
-
+    ) -> Dict[TaskStatus, int]:
+        return await self.dao.count_tasks_by_status(project_id=project_id)
     # --- ARTIFACTS --------------------------------------------------------- #
 
     async def create_artifact(
@@ -173,13 +145,27 @@ class BlackboardService:
         project_id: UUID,
         task_id: Optional[UUID] = None,
         artifact_type: Optional[ArtifactType] = None,
+        limit: Optional[int] = None,
     ) -> List[BlackboardArtifact]:
         return await self.dao.list_artifacts(
             project_id=project_id,
             task_id=task_id,
             artifact_type=artifact_type,
+            limit=limit,
         )
 
+    async def count_artifacts(
+        self,
+        *,
+        project_id: UUID,
+        task_id: Optional[UUID] = None,
+        artifact_type: Optional[ArtifactType] = None,
+    ) -> int:
+        return await self.dao.count_artifacts(
+            project_id=project_id,
+            task_id=task_id,
+            artifact_type=artifact_type,
+        )
     # --- APPROVALS --------------------------------------------------------- #
 
     async def create_approval(

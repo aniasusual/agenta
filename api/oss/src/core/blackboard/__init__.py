@@ -8,9 +8,11 @@ from oss.src.core.blackboard.types import (
     ArtifactType,
     BlackboardArtifact,
     BlackboardArtifactCreate,
+    BlackboardConflictError,
     BlackboardTask,
     BlackboardTaskCreate,
     BlackboardTaskEdit,
+    BlackboardValidationError,
     TaskPriority,
     TaskStatus,
 )
@@ -28,6 +30,8 @@ __all__ = [
     "ActionApproval",
     "ActionApprovalCreate",
     "ActionApprovalResolve",
+    "BlackboardConflictError",
+    "BlackboardValidationError",
     "BlackboardDAOInterface",
     "BlackboardService",
 ]

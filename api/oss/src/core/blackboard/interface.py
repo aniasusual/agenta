@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 from uuid import UUID
 
 from oss.src.core.blackboard.types import (
@@ -47,6 +47,16 @@ class BlackboardDAOInterface(ABC):
         pass
 
     @abstractmethod
+    async def update_task_and_unblock_dependents(
+        self,
+        *,
+        project_id: UUID,
+        task_id: UUID,
+        task_edit: BlackboardTaskEdit,
+    ) -> Tuple[Optional[BlackboardTask], List[BlackboardTask]]:
+        pass
+
+    @abstractmethod
     async def list_tasks(
         self,
         *,
@@ -56,6 +66,13 @@ class BlackboardDAOInterface(ABC):
     ) -> List[BlackboardTask]:
         pass
 
+    @abstractmethod
+    async def count_tasks_by_status(
+        self,
+        *,
+        project_id: UUID,
+    ) -> Dict[TaskStatus, int]:
+        pass
     @abstractmethod
     async def create_artifact(
         self,
@@ -72,9 +89,19 @@ class BlackboardDAOInterface(ABC):
         project_id: UUID,
         task_id: Optional[UUID] = None,
         artifact_type: Optional[ArtifactType] = None,
+        limit: Optional[int] = None,
     ) -> List[BlackboardArtifact]:
         pass
 
+    @abstractmethod
+    async def count_artifacts(
+        self,
+        *,
+        project_id: UUID,
+        task_id: Optional[UUID] = None,
+        artifact_type: Optional[ArtifactType] = None,
+    ) -> int:
+        pass
     @abstractmethod
     async def create_approval(
         self,

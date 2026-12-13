@@ -2134,14 +2134,17 @@ class ToolsRouter:
                     detail=f"Invalid characters in workflow tool segment: {segment!r}",
                 )
 
-    async def _resolve_child_subagent_session_id(
+    async def _resolve_parent_session_id(
         self,
         *,
+        request: Request,
         project_id: UUID,
         parent_run_id: str | None,
-        target_key: str,
     ) -> str | None:
-        if not parent_run_id or not target_key:
+        raw_hdr = (request.headers.get("x-agenta-parent-session-id") or "").strip()
+        if raw_hdr and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", raw_hdr):
+            return raw_hdr
+        if not parent_run_id:
             return None
         cache_key = f"{project_id}:{parent_run_id}"
         parent_session_id = self._parent_run_sessions.get(cache_key)
@@ -2152,11 +2155,8 @@ class ToolsRouter:
                     row = (
                         await db_sess.execute(
                             sa_text(
-                                "SELECT session_id FROM session_streams "
-                                "WHERE project_id = :pid AND turn_id = :rid AND session_id IS NOT NULL "
-                                "UNION ALL "
                                 "SELECT session_id FROM session_turns "
-                                "WHERE project_id = :pid AND CAST(id AS text) = :rid AND session_id IS NOT NULL "
+                                "WHERE project_id = :pid AND (turn_id = :rid OR CAST(id AS text) = :rid) AND session_id IS NOT NULL "
                                 "LIMIT 1"
                             ),
                             {"pid": project_id, "rid": parent_run_id},
@@ -2172,6 +2172,57 @@ class ToolsRouter:
                         next(iter(self._parent_run_sessions)), None
                     )
                 self._parent_run_sessions[cache_key] = parent_session_id
+        return parent_session_id
+
+    async def _resolve_child_subagent_session_id(
+        self,
+        *,
+        project_id: UUID,
+        parent_run_id: str | None,
+        target_key: str,
+        request: Request | None = None,
+    ) -> str | None:
+        if not target_key:
+            return None
+        parent_session_id = (
+            await self._resolve_parent_session_id(
+                request=request,
+                project_id=project_id,
+                parent_run_id=parent_run_id,
+            )
+            if request is not None
+            else None
+        )
+        if not parent_session_id and parent_run_id:
+            cache_key = f"{project_id}:{parent_run_id}"
+            parent_session_id = self._parent_run_sessions.get(cache_key)
+            if not parent_session_id:
+                try:
+                    engine = get_transactions_engine()
+                    async with engine.session() as db_sess:
+                        row = (
+                            await db_sess.execute(
+                                sa_text(
+                                    "SELECT session_id FROM session_streams "
+                                    "WHERE project_id = :pid AND turn_id = :rid AND session_id IS NOT NULL "
+                                    "UNION ALL "
+                                    "SELECT session_id FROM session_turns "
+                                    "WHERE project_id = :pid AND (turn_id = :rid OR CAST(id AS text) = :rid) AND session_id IS NOT NULL "
+                                    "LIMIT 1"
+                                ),
+                                {"pid": project_id, "rid": parent_run_id},
+                            )
+                        ).first()
+                        if row and row[0]:
+                            parent_session_id = str(row[0])
+                except Exception:
+                    parent_session_id = None
+                if parent_session_id:
+                    if len(self._parent_run_sessions) >= 2048:
+                        self._parent_run_sessions.pop(
+                            next(iter(self._parent_run_sessions)), None
+                        )
+                    self._parent_run_sessions[cache_key] = parent_session_id
         if not parent_session_id:
             return None
         derived = uuid5(
@@ -2179,7 +2230,6 @@ class ToolsRouter:
             f"agenta-subagent:{project_id}:{parent_session_id}:{target_key}",
         ).hex[:24]
         return f"sub_{derived}"
-
     async def _call_workflow_tool(
         self,
         *,
@@ -2270,6 +2320,7 @@ class ToolsRouter:
             project_id=project_id,
             parent_run_id=child.context.parent_run_id,
             target_key=remainder,
+            request=request,
         )
         invoke_request = WorkflowServiceRequest(
             references=references,
@@ -2357,9 +2408,10 @@ class ToolsRouter:
             )
 
         parent_run_id = child.context.parent_run_id
+        flight_scope = parent_run_id or child_session_id
         flight_key: tuple[str, str, str] | None = (
-            (str(project_id), parent_run_id, body.data.id)
-            if parent_run_id and body.data.id
+            (str(project_id), flight_scope, body.data.id)
+            if flight_scope and body.data.id
             else None
         )
 
@@ -2450,12 +2502,21 @@ class ToolsRouter:
             finally:
                 flight.subscribers = max(0, flight.subscribers - 1)
                 if flight.subscribers == 0 and not flight.task.done():
-                    flight.task.cancel()
+                    if flight_key is not None:
+                        async def _cancel_if_still_unsubscribed() -> None:
+                            await asyncio.sleep(0.35)
+                            if flight.subscribers == 0 and not flight.task.done():
+                                flight.task.cancel()
+
+                        asyncio.create_task(_cancel_if_still_unsubscribed())
+                    else:
+                        flight.task.cancel()
 
         return StreamingResponse(
             _ndjson_stream(),
             media_type="application/x-ndjson",
             headers={
+                "Content-Encoding": "identity",
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",

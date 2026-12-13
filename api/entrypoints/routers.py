@@ -672,7 +672,38 @@ app.middleware("http")(throttling_middleware)
 app.middleware("http")(auth_middleware)
 app.middleware("http")(analytics_middleware)
 
-app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
+class _StreamingBypassGZipMiddleware:
+    """Bypass Starlette GZipMiddleware on SSE and NDJSON streaming requests so
+    small keepalive/heartbeat frames flush over the socket immediately instead
+    of buffering inside zlib's deflate window until stream EOF."""
+
+    def __init__(self, app, *, minimum_size: int = 1000, compresslevel: int = 5):
+        self._raw_app = app
+        self._gzip_app = GZipMiddleware(
+            app,
+            minimum_size=minimum_size,
+            compresslevel=compresslevel,
+        )
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            accept = ""
+            for k, v in scope.get("headers") or ():
+                if k == b"accept":
+                    accept = v.decode("latin-1", errors="ignore").lower()
+                    break
+            if (
+                "application/x-ndjson" in accept
+                or "text/event-stream" in accept
+                or path.endswith("/watch")
+            ):
+                await self._raw_app(scope, receive, send)
+                return
+        await self._gzip_app(scope, receive, send)
+
+
+app.add_middleware(_StreamingBypassGZipMiddleware, minimum_size=1000, compresslevel=5)
 
 app.add_middleware(get_supertokens_middleware())
 # Added right after SuperTokens => wraps it, inside CORS, so rejections keep CORS headers.

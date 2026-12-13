@@ -64,9 +64,6 @@ services:
             --log-level info
             --access-logfile -
             --error-logfile -
-        # === STORAGE ============================================== #
-        volumes:
-            - /var/run/docker.sock:/var/run/docker.sock
         # === CONFIGURATION ======================================== #
         env_file:
             - ${ENV_FILE:-./.env.oss.gh}
@@ -79,6 +76,13 @@ services:
             # teardown): same address and shared token as the `services` container.
             - AGENTA_RUNNER_INTERNAL_URL=${AGENTA_RUNNER_INTERNAL_URL:-http://runner:8765}
             - AGENTA_RUNNER_TOKEN=${AGENTA_RUNNER_TOKEN:?AGENTA_RUNNER_TOKEN is required}
+            - DOCKER_NETWORK_MODE=${DOCKER_NETWORK_MODE:-bridge}
+            - AGENTA_STORE_ENDPOINT_URL=${AGENTA_STORE_ENDPOINT_URL:-}
+            - AGENTA_STORE_ACCESS_KEY=${AGENTA_STORE_ACCESS_KEY:-}
+            - AGENTA_STORE_SECRET_KEY=${AGENTA_STORE_SECRET_KEY:-}
+            - AGENTA_STORE_REGION=${AGENTA_STORE_REGION:-us-east-1}
+            - AGENTA_STORE_BUCKET=${AGENTA_STORE_BUCKET:-}
+            - AGENTA_STORE_SIGNING_KEY=${AGENTA_STORE_SIGNING_KEY:-}
             # Unset leaves the code default (3600s) in place.
             - AGENTA_MOUNTS_CREDENTIALS_TTL_SECONDS=${AGENTA_MOUNTS_CREDENTIALS_TTL_SECONDS:-}
         # === NETWORK ============================================== #
@@ -92,6 +96,8 @@ services:
                 condition: service_healthy
             alembic:
                 condition: service_completed_successfully
+            supertokens:
+                condition: service_healthy
             redis-volatile:
                 condition: service_healthy
             redis-durable:
@@ -124,9 +130,6 @@ services:
                 "-m",
                 "entrypoints.worker_streams",
             ]
-        # === STORAGE ============================================== #
-        volumes:
-            - /var/run/docker.sock:/var/run/docker.sock
         # === CONFIGURATION ======================================== #
         env_file:
             - ${ENV_FILE:-./.env.oss.gh}
@@ -170,9 +173,6 @@ services:
                 "-m",
                 "entrypoints.worker_queues",
             ]
-        # === STORAGE ============================================== #
-        volumes:
-            - /var/run/docker.sock:/var/run/docker.sock
         # === CONFIGURATION ======================================== #
         env_file:
             - ${ENV_FILE:-./.env.oss.gh}
@@ -212,9 +212,6 @@ services:
         # === EXECUTION ============================================ #
         init: true
         command: supercronic /app/crontab
-        # === STORAGE ============================================== #
-        volumes:
-            - /var/run/docker.sock:/var/run/docker.sock
         # === CONFIGURATION ======================================== #
         env_file:
             - ${ENV_FILE:-./.env.oss.gh}
@@ -239,9 +236,6 @@ services:
             dockerfile: api/docker/Dockerfile.gh
         # === EXECUTION ============================================ #
         command: sh -c "python -m oss.databases.postgres.migrations.runner"
-        # === STORAGE ============================================== #
-        volumes:
-            - /var/run/docker.sock:/var/run/docker.sock
         # === CONFIGURATION ======================================== #
         env_file:
             - ${ENV_FILE:-./.env.oss.gh}
@@ -342,6 +336,7 @@ services:
             AGENTA_API_INTERNAL_URL: ${AGENTA_API_INTERNAL_URL:-http://api:8000}
             AGENTA_API_KEY: ${AGENTA_API_KEY:-}
             AGENTA_RUNNER_TOKEN: ${AGENTA_RUNNER_TOKEN:?AGENTA_RUNNER_TOKEN is required}
+            AGENTA_RUNNER_STATE_DIR: /var/lib/agenta/runner-state
             AGENTA_RUNNER_ENABLED_SANDBOX_PROVIDERS: ${AGENTA_RUNNER_ENABLED_SANDBOX_PROVIDERS:-local}
             AGENTA_RUNNER_DEFAULT_SANDBOX_PROVIDER: ${AGENTA_RUNNER_DEFAULT_SANDBOX_PROVIDER:-local}
             # Worst-case turn duration. Keep AGENTA_MOUNTS_CREDENTIALS_TTL_SECONDS (API) above it
@@ -350,6 +345,7 @@ services:
             # Defaults: 30 min without progress; 30 min for one tool call.
             AGENTA_RUNNER_RUN_IDLE_TIMEOUT_MS: ${AGENTA_RUNNER_RUN_IDLE_TIMEOUT_MS:-}
             AGENTA_RUNNER_TOOL_CALL_TIMEOUT_MS: ${AGENTA_RUNNER_TOOL_CALL_TIMEOUT_MS:-}
+            PI_CODING_AGENT_DIR: ${PI_CODING_AGENT_DIR:-/pi-agent}
             AGENTA_RUNNER_DAYTONA_API_KEY: ${AGENTA_RUNNER_DAYTONA_API_KEY:-}
             AGENTA_RUNNER_DAYTONA_API_URL: ${AGENTA_RUNNER_DAYTONA_API_URL:-}
             AGENTA_RUNNER_DAYTONA_TARGET: ${AGENTA_RUNNER_DAYTONA_TARGET:-}
@@ -362,6 +358,8 @@ services:
             AGENTA_RUNNER_DAYTONA_OPAQUE_SECRETS: ${AGENTA_RUNNER_DAYTONA_OPAQUE_SECRETS:-}
             AGENTA_RUNNER_LIVE_FRAMES: ${AGENTA_RUNNER_LIVE_FRAMES:-true}
         # === NETWORK ============================================== #
+        volumes:
+            - runner-state:/var/lib/agenta/runner-state
         networks:
             - agenta-gh-ssl-network
         # === RUNTIME ============================================== #
@@ -551,7 +549,7 @@ services:
         # === STORAGE ============================================== #
         volumes:
             - ./ssl/traefik.yml:/traefik.yml
-            - /var/run/docker.sock:/var/run/docker.sock
+            - /var/run/docker.sock:/var/run/docker.sock:ro
             - ${AGENTA_SSL_DIR:-/home/ubuntu/ssl_certificates}/acme.json:/acme.json
         # === NETWORK ============================================== #
         networks:
@@ -633,6 +631,7 @@ networks:
     agenta-gh-ssl-network:
 
 volumes:
+    runner-state:
     postgres-data:
     redis-volatile-data:
     redis-durable-data:

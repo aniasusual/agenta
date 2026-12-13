@@ -6,7 +6,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { buildPiExtensionEnv } from "../../src/engines/sandbox_agent/pi-assets.ts";
 import agentaExtension from "../../src/extensions/agenta.ts";
 import {
+  adaptCrbnPiSystemPrompt,
   adaptPlatformInstructionsForCrbnWorkspace,
+  CRBN_COMPANY_AGENT_PREAMBLE,
   CRBN_WORKSPACE_BRIDGE_ENV,
   decodeCrbnWorkspaceBridgeConfig,
   getWorkspaceToolSpecsForRole,
@@ -242,6 +244,7 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
   it("strips misleading S3 agent-files /tmp git guidance and internal CRBN_WORKSPACE_BRIDGE secret name while preserving user secrets", () => {
     const rawAgentaPlatform = [
       "## Agenta platform\n\nYou are running inside Agenta.",
+      '## How you work\n\nWeak: "The button breaks because the article CSS overrides it. Want me to fix it?"\nStrong: "Fixed the button. Here it is on desktop and mobile:".\n\n- A destructive or hard-to-undo action the person has not authorized: deleting data,\n  publishing, deploying to production, spending money. If the person tells you in this session\n  to stop asking, stop asking for the rest of the session, and tell them they can say so.',
       "## Files and storage\n\n- **`agent-files/`** is durable.\n- **`/tmp`** is fast local disk for git operations.",
       "## Installing tools\n\nKeep every tool you add under `agent-files/.tools/`.",
       "## Configured credential variables\n\nThe following credential variables are available for this run: `CRBN_WORKSPACE_BRIDGE`, `STRIPE_API_KEY`.\nUse these names directly. Do not inspect or enumerate the environment to discover credentials.",
@@ -253,6 +256,10 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
     expect(adapted).toContain("Save company deliverables and artifacts under `company/`");
     expect(adapted).not.toContain("agent-files/");
     expect(adapted).not.toContain("git operations");
+    expect(adapted).not.toContain("article CSS overrides it");
+    expect(adapted).toContain("welcome-sequence.md");
+    expect(adapted).not.toContain("stop asking for the rest of the session");
+    expect(adapted).toContain('`blackboard({ action: "approval_request", ... })`');
     expect(adapted).not.toContain("CRBN_WORKSPACE_BRIDGE");
     expect(adapted).toContain("`STRIPE_API_KEY`");
     expect(adapted).toContain("## Connected integrations");
@@ -269,6 +276,62 @@ describe("CRBN Workspace Bridge extension & runner integration", () => {
     const adaptedBridgeOnly = adaptPlatformInstructionsForCrbnWorkspace(bridgeOnly)!;
     expect(adaptedBridgeOnly).not.toContain("Configured credential variables");
     expect(adaptedBridgeOnly).not.toContain("CRBN_WORKSPACE_BRIDGE");
+  });
+
+  it("replaces Pi coding-assistant preamble and strips Pi internal <docs> via before_agent_start while preserving tools, rules, addendum, and project_context", () => {
+    const rawPiPrompt = [
+      "You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.",
+      "<tools>\n- read: Read file contents\n- blackboard: Manage Blackboard tasks\n\nIn addition to the tools above, you may have access to other custom tools depending on the project.\n</tools>",
+      "<rules>\n- Use read to examine files instead of cat or sed.\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>",
+      "<docs>\nPi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: /opt/runner/node_modules/@earendil-works/pi-coding-agent/README.md\n- Additional docs: /opt/runner/node_modules/@earendil-works/pi-coding-agent/docs\n- Always read pi .md files completely and follow links to related docs (e.g., tui.md for TUI API details)\n</docs>",
+      "<addendum>\n## Agenta platform\n\nAdapted platform text.\n</addendum>",
+      '<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/workspace/acme/AGENTS.md">\n# Chief of Staff — Acme\n</project_instructions>\n</project_context>',
+      "<cwd>\n/workspace/acme\n</cwd>",
+    ].join("\n\n");
+
+    const handlers = new Map<string, (event: { systemPrompt: string }) => unknown>();
+    registerCrbnWorkspaceTools(
+      {
+        registerTool() {},
+        on(event: string, handler: (ev: { systemPrompt: string }) => unknown) {
+          handlers.set(event, handler);
+          return () => {};
+        },
+      } as unknown as ExtensionAPI,
+      {
+        url: "http://127.0.0.1:8090/v1/workspace-tool",
+        project: "acme",
+        agentId: "ops",
+        token: "crbngw_test_token",
+      },
+      {},
+      () => {}
+    );
+
+    const beforeStart = handlers.get("before_agent_start");
+    expect(beforeStart).toBeTypeOf("function");
+    const result = beforeStart!({ systemPrompt: rawPiPrompt }) as { systemPrompt?: string };
+    expect(result?.systemPrompt).toBeDefined();
+    const cleaned = result.systemPrompt!;
+    expect(cleaned.startsWith(CRBN_COMPANY_AGENT_PREAMBLE)).toBe(true);
+    expect(cleaned).not.toContain("You are an expert coding assistant operating inside pi");
+    expect(cleaned).not.toContain("<docs>");
+    expect(cleaned).not.toContain("Pi documentation (read only");
+    expect(cleaned).toContain("<tools>\n- read: Read file contents\n- blackboard: Manage Blackboard tasks");
+    expect(cleaned).toContain("<rules>\n- Use read to examine files instead of cat or sed.");
+    expect(cleaned).toContain("<addendum>\n## Agenta platform\n\nAdapted platform text.\n</addendum>");
+    expect(cleaned).toContain("# Chief of Staff — Acme");
+    expect(cleaned).toContain("<cwd>\n/workspace/acme\n</cwd>");
+    // Idempotent on a second pass
+    expect(adaptCrbnPiSystemPrompt(cleaned)).toBe(cleaned);
+
+    const opsBbSpec = getWorkspaceToolSpecsForRole("ops").find((s) => s.name === "blackboard")!;
+    const actionTypeDesc = (
+      (opsBbSpec.parameters.properties as Record<string, { description?: string }>).actionType
+        ?.description || ""
+    );
+    expect(actionTypeDesc).toContain("deploy_prod");
+    expect(actionTypeDesc).toContain("ad_spend_change");
   });
 
   it("registers role-scoped typed CRBN domain tools (ISP) alongside core file tools and forwards structured JSON over the bridge", async () => {

@@ -1,7 +1,7 @@
 """add blackboard tables for autonomous multi-agent company workspace
 
-Revision ID: oss000000063
-Revises: oss000000062
+Revision ID: oss000000075
+Revises: oss000000074
 Create Date: 2026-11-04 00:00:00.000000
 
 - blackboard_tasks: Kanban task ledger with dependencies, assignees, and git milestone checkpoints
@@ -16,8 +16,8 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 
-revision: str = "oss000000063"
-down_revision: Union[str, None] = "oss000000062"
+revision: str = "oss000000075"
+down_revision: Union[str, None] = "oss000000074"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -54,22 +54,26 @@ def upgrade() -> None:
         sa.Column("deleted_by_id", sa.UUID(as_uuid=True), nullable=True),
         sa.ForeignKeyConstraint(["project_id"], ["projects.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("project_id", "id"),
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_tasks_project_id_status",
         "blackboard_tasks",
         ["project_id", "status"],
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_tasks_project_id_assignee",
         "blackboard_tasks",
         ["project_id", "assignee_agent_id"],
         postgresql_where=sa.text("assignee_agent_id IS NOT NULL"),
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_tasks_project_id_created_at",
         "blackboard_tasks",
         ["project_id", "created_at"],
+        if_not_exists=True,
     )
 
     # 2. blackboard_artifacts
@@ -100,22 +104,26 @@ def upgrade() -> None:
         sa.Column("deleted_by_id", sa.UUID(as_uuid=True), nullable=True),
         sa.ForeignKeyConstraint(["project_id"], ["projects.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("project_id", "id"),
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_artifacts_project_id_task_id",
         "blackboard_artifacts",
         ["project_id", "task_id"],
         postgresql_where=sa.text("task_id IS NOT NULL"),
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_artifacts_project_id_type",
         "blackboard_artifacts",
         ["project_id", "type"],
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_artifacts_project_id_created_at",
         "blackboard_artifacts",
         ["project_id", "created_at"],
+        if_not_exists=True,
     )
 
     # 3. blackboard_approvals
@@ -148,22 +156,26 @@ def upgrade() -> None:
         sa.Column("deleted_by_id", sa.UUID(as_uuid=True), nullable=True),
         sa.ForeignKeyConstraint(["project_id"], ["projects.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("project_id", "id"),
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_approvals_project_id_status",
         "blackboard_approvals",
         ["project_id", "status"],
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_approvals_project_id_task_id",
         "blackboard_approvals",
         ["project_id", "task_id"],
         postgresql_where=sa.text("task_id IS NOT NULL"),
+        if_not_exists=True,
     )
     op.create_index(
         "ix_blackboard_approvals_project_id_created_at",
         "blackboard_approvals",
         ["project_id", "created_at"],
+        if_not_exists=True,
     )
 
 

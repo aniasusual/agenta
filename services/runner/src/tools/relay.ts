@@ -746,6 +746,7 @@ async function executeAllowedRelayedTool(
     {
       timeoutMs: spec.timeoutMs,
       runKind: runContext?.run?.kind,
+      parentSessionId: runContext?.session?.id,
       signal,
       toolCallBudgetMs: callback.toolCallBudgetMs,
     },

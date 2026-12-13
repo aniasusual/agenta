@@ -1,8 +1,8 @@
 log:
-  level: DEBUG
+  level: INFO
 api:
-  dashboard: true
-  insecure: true
+  dashboard: false
+  insecure: false
 entryPoints:
   web:
     address: ":80"
@@ -18,12 +18,10 @@ entryPoints:
 certificatesResolvers:
   myResolver:
     acme:
-      tlschallenge: true
-      email: "youremailaddress@prodivder.com"
+      email: "support@80degreeslabs.com"
       storage: "acme.json"
-      httpChallenge: # Using HTTP challenge for non-standard HTTPS port
-        entryPoint: "web" # Validates domain ownership via port 80
-
+      httpChallenge:
+        entryPoint: "web"
 providers:
   docker:
-    constraints: "Label(`com.docker.compose.project`,`agenta-gh-ssl`)"
+    constraints: "Label(`com.docker.compose.project`,`agenta-gh-ssl`) || Label(`traefik.crbn.gateway`,`true`)"

@@ -203,6 +203,8 @@ export interface CallAgentaToolOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   runKind?: string;
+  /** Parent session id, forwarded so server-side reference tools keep per-thread child memory & single-flight scope. */
+  parentSessionId?: string;
   /** The harness's own limit for this tool call, sent as `TOOL_CALL_BUDGET_HEADER`. */
   toolCallBudgetMs?: number;
   /**
@@ -343,6 +345,24 @@ async function readWorkflowNdjsonResponse(
   return terminalCall;
 }
 
+export function resolveDirectCallbackEndpoint(endpoint: string): string {
+  const internalBase = (process.env.AGENTA_API_INTERNAL_URL || "").trim().replace(/\/+$/, "");
+  if (!internalBase || !endpoint) return endpoint;
+  try {
+    const parsed = new URL(endpoint);
+    const isHairpinHost =
+      parsed.hostname === "localhost" || parsed.hostname === "host.docker.internal";
+    const isDefaultHttpPort = !parsed.port || parsed.port === "80";
+    if (isHairpinHost && isDefaultHttpPort) {
+      const internalUrl = new URL(internalBase);
+      parsed.protocol = internalUrl.protocol;
+      parsed.host = internalUrl.host;
+      return parsed.toString();
+    }
+  } catch {}
+  return endpoint;
+}
+
 export async function callAgentaTool(
   endpoint: string,
   authorization: string | undefined,
@@ -351,14 +371,23 @@ export async function callAgentaTool(
   args: unknown,
   options: CallAgentaToolOptions = {},
 ): Promise<string> {
+  const targetEndpoint = resolveDirectCallbackEndpoint(endpoint);
   const isWorkflowCall =
     callRef.startsWith("workflow.") || callRef.startsWith("workflow__");
   const headers: Record<string, string> = {
     "content-type": "application/json",
-    ...(isWorkflowCall ? { accept: "application/x-ndjson, application/json" } : {}),
+    ...(isWorkflowCall
+      ? {
+          accept: "application/x-ndjson, application/json",
+          "accept-encoding": "identity",
+        }
+      : {}),
   };
   if (authorization) headers["authorization"] = authorization;
   if (options.runKind) headers["x-agenta-run-kind"] = options.runKind;
+  if (options.parentSessionId) {
+    headers["x-agenta-parent-session-id"] = options.parentSessionId;
+  }
   if (options.toolCallBudgetMs && options.toolCallBudgetMs > 0) {
     headers[TOOL_CALL_BUDGET_HEADER] = String(
       Math.floor(options.toolCallBudgetMs),
@@ -374,39 +403,66 @@ export async function callAgentaTool(
 
   const dbg = process.env.AGENTA_RUNNER_DEBUG_TOOLS ? console.error : undefined;
   dbg?.(
-    `[tool-call] -> ${callRef} POST ${endpoint} auth=${authorization ? "yes" : "no"}`,
+    `[tool-call] -> ${callRef} POST ${targetEndpoint} auth=${authorization ? "yes" : "no"}`,
   );
 
-  let response: Response;
-  try {
-    response = await (
-      await fetchForBudget(budgetMs)
-    )(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        data: {
-          id: toolCallId,
-          type: "function",
-          // Arguments as an object (not a JSON string) to avoid double-encoding.
-          function: { name: callRef, arguments: args ?? {} },
-        },
-        ...(options.context ? { context: options.context } : {}),
-      }),
-      signal: combined,
-    });
-  } catch (err) {
-    dbg?.(
-      `[tool-call] !! ${callRef} transport error: ${err instanceof Error ? err.message : err}`,
-    );
-    throw new Error(
-      `tool call ${callRef} failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+  const requestBody = JSON.stringify({
+    data: {
+      id: toolCallId,
+      type: "function",
+      // Arguments as an object (not a JSON string) to avoid double-encoding.
+      function: { name: callRef, arguments: args ?? {} },
+    },
+    ...(options.context ? { context: options.context } : {}),
+  });
+  const doFetch = async (): Promise<Response> => {
+    try {
+      return await (await fetchForBudget(budgetMs))(targetEndpoint, {
+        method: "POST",
+        headers,
+        body: requestBody,
+        signal: combined,
+      });
+    } catch (err) {
+      dbg?.(
+        `[tool-call] !! ${callRef} transport error: ${err instanceof Error ? err.message : err}`,
+      );
+      throw new Error(
+        `tool call ${callRef} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  let response = await doFetch();
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
   if (response.ok && contentType.includes("application/x-ndjson")) {
-    const parsedStream = await readWorkflowNdjsonResponse(response, callRef);
+    let parsedStream: ToolCallEnvelope;
+    try {
+      parsedStream = await readWorkflowNdjsonResponse(response, callRef);
+    } catch (streamErr) {
+      const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+      const isDeterministicStreamError = msg.startsWith(`tool call ${callRef} failed: HTTP `);
+      if (!combined.aborted && !isDeterministicStreamError) {
+        // Re-attach once to the server's single-flight flight_key if an intermediate proxy dropped the socket
+        await new Promise((r) => setTimeout(r, 80));
+        if (!combined.aborted) {
+          const retryRes = await doFetch();
+          const retryCt = (retryRes.headers.get("content-type") ?? "").toLowerCase();
+          if (retryRes.ok && retryCt.includes("application/x-ndjson")) {
+            parsedStream = await readWorkflowNdjsonResponse(retryRes, callRef);
+          } else {
+            throw new Error(`tool call ${callRef} failed: ${msg}`);
+          }
+        } else {
+          throw new Error(`tool call ${callRef} failed: ${msg}`);
+        }
+      } else {
+        throw streamErr instanceof Error && msg.startsWith(`tool call ${callRef} failed`)
+          ? streamErr
+          : new Error(`tool call ${callRef} failed: ${msg}`);
+      }
+    }
     const content = parsedStream.call?.data?.content;
     const status = parsedStream.call?.status;
     const detail =
@@ -429,7 +485,6 @@ export async function callAgentaTool(
       GATEWAY_RESULT_STEERING_MESSAGE,
     );
   }
-
   const { text: bodyText } = await readBoundedResponseText(response);
   dbg?.(
     `[tool-call] <- ${callRef} HTTP ${response.status} body=${bodyText.slice(0, 300)}`,
